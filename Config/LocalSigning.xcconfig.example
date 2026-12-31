@@ -1,0 +1,47 @@
+// LocalSigning.xcconfig.example
+//
+// Copy this file to `Config/LocalSigning.xcconfig` (or use a gitignored
+// `*.xcconfig.local` override) to configure local Apple Developer ID signing
+// without ever committing personal Team IDs, names, or certificate identities.
+//
+//   cp Config/LocalSigning.xcconfig.example Config/LocalSigning.xcconfig
+//
+// Both `Config/LocalSigning.xcconfig` and `*.xcconfig.local` are listed in
+// `.gitignore`. Never commit real signing identities or notarization secrets.
+
+// ---------------------------------------------------------------------------
+// 1. Default Local Development (Ad-Hoc Signing, No Apple Developer Account)
+// ---------------------------------------------------------------------------
+// Uncomment this block for local unsigned / ad-hoc builds and unit testing:
+//
+// CODE_SIGN_STYLE = Manual
+// DEVELOPMENT_TEAM =
+// CODE_SIGN_IDENTITY = -
+// AD_HOC_CODE_SIGNING_ALLOWED = YES
+// ENABLE_HARDENED_RUNTIME = YES
+// OTHER_CODE_SIGN_FLAGS = --timestamp=none
+
+// ---------------------------------------------------------------------------
+// 2. Direct Distribution (Developer ID Application + Apple Notarization)
+// ---------------------------------------------------------------------------
+// Replace placeholders with your own Apple Developer Team ID and installed
+// "Developer ID Application" signing certificate identity from Keychain Access:
+//
+//   security find-identity -v -p codesigning
+//
+CODE_SIGN_STYLE = Manual
+DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID
+CODE_SIGN_IDENTITY = Developer ID Application: Your Name (YOUR_APPLE_TEAM_ID)
+AD_HOC_CODE_SIGNING_ALLOWED = NO
+ENABLE_HARDENED_RUNTIME = YES
+CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO
+OTHER_CODE_SIGN_FLAGS = --timestamp
+
+// Notarization note:
+// Store Apple Notary Service credentials exclusively in the macOS Keychain via:
+//   xcrun notarytool store-credentials "charlotte-notary" \
+//     --apple-id "you@example.com" \
+//     --team-id "YOUR_APPLE_TEAM_ID" \
+//     --password "<app-specific-password>"
+// Keep temporary ExportOptions.plist files outside the Git working tree
+// (for example, in /tmp) and verify ExportOptions.plist remains gitignored.

@@ -1,0 +1,80 @@
+name: Bug Report
+description: Report a crash, incorrect output, or unexpected behavior in charlotte-macos
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please fill in the details below so maintainers can reproduce the issue on macOS 27 Apple Silicon.
+        Do **not** attach copyrighted game files (`.usm`, `.hca`, game fonts, or full cutscenes).
+
+  - type: input
+    id: app_version
+    attributes:
+      label: Charlotte for macOS Version / Commit
+      description: Release version or git commit SHA
+      placeholder: "e.g. 0.1.0 or commit abc1234"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: macOS Version & Apple Silicon Model
+      description: Output of `sw_vers` and your Mac chip
+      placeholder: "e.g. macOS 27.2.1 (arm64), Apple M4 Max"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Area
+      options:
+        - Desktop App (AppKit UI / Queue / Settings)
+        - Decryption / Audio / Subtitle Muxing
+        - Video Restoration / Upscaling / Name Cards
+        - On-Demand Asset or Subtitle Download
+        - Game Directory / Font Discovery
+        - Build / Packaging / Signing
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Clearly describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open Charlotte for macOS
+        2. Add cutscene file(s) with settings ...
+        3. Start processing
+        4. Observe error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Crash Report
+      description: Paste redacted log excerpts (remove personal paths or usernames if desired).
+      render: text
+
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: I am running on macOS 27.0+ with Apple Silicon (`arm64`).
+          required: true
+        - label: I have checked existing open issues to avoid duplicates.
+          required: true

@@ -1,0 +1,37 @@
+name: Feature Request
+description: Suggest an improvement, macOS HIG refinement, or upstream parity feature
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea to improve `charlotte-macos` or bring a missing upstream capability from `The-Steambird/charlotte` or `MonsieurVerite`? Share the details below.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow is missing, awkward, or slower than it should be?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, macOS UI interaction, or pipeline improvement you would like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: upstream_context
+    attributes:
+      label: Upstream Reference (Optional)
+      description: Link any relevant feature, commit, or issue in `The-Steambird/charlotte` or `The-Steambird/MonsieurVerite`.
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered (Optional)
+      description: Any workarounds or alternative designs you considered.

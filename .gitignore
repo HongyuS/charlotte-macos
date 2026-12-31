@@ -1,0 +1,99 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# Xcode, SwiftPM & Instruments
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.moved-aside
+*.hmap
+*.xcarchive/
+*.dSYM/
+*.dSYM.zip
+*.app/
+*.dmg
+*.pkg
+*.ipa
+*.xcframework/
+*.trace/
+*.atrc
+Package.resolved.bak
+# Uncomment if the Xcode project is generated on demand via XcodeGen:
+# Charlotte.xcodeproj/
+
+# Local Signing, Certificates & Notarization Secrets (NEVER commit)
+LocalSigning.xcconfig
+Config/LocalSigning.xcconfig
+*.xcconfig.local
+ExportOptions.plist
+*.p12
+*.cer
+*.der
+*.mobileprovision
+*.provisionprofile
+*.pem
+.env
+.env.local
+.env.*.local
+
+# Exported Local Xcode Agent Skills (Apple-published; regenerate locally via:
+#   xcrun agent skills export --output-dir .agents/skills --replace-existing)
+.agents/skills/
+
+# Rust / Cargo
+target/
+**/*.rs.bk
+*.pdb
+
+# Python / uv / Tooling Caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Prebuilt Native Toolchains (downloaded from CI releases) & Local Media Artifacts
+.build/tools/
+Vendor/
+*.usm
+*.hca
+*.ivf
+*.mkv
+*.mp4
+*.webm
+*.bsindex
+*.lwi
+*.ffindex
+
+# Defensive Guards Against Committing Proprietary Game Assets, Fonts & Keys
+cards/data/
+capture/secrets/
+Subtitle/
+keys.json
+recovered_keys.json
+*.ttf
+*.otf
+*.npz
+
+# Editors & Logs
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+*.swp
+*.swo
+*~
+*.log

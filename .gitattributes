@@ -1,0 +1,46 @@
+# Normalize all text files to LF in the repository and working tree
+* text=auto eol=lf
+
+# Explicitly mark source and documentation formats as text with LF endings
+*.swift text eol=lf
+*.h text eol=lf
+*.m text eol=lf
+*.mm text eol=lf
+*.c text eol=lf
+*.cpp text eol=lf
+*.metal text eol=lf
+*.rs text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.plist text eol=lf
+*.entitlements text eol=lf
+*.xcconfig text eol=lf
+*.xcconfig.example text eol=lf
+*.xcstrings text eol=lf
+*.pbxproj text eol=lf
+Makefile text eol=lf
+
+# Binary assets and native archives
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.icns binary
+*.car binary
+*.onnx binary
+*.mlmodel binary
+*.safetensors binary
+*.ttf binary
+*.otf binary
+*.a binary
+*.dylib binary
+*.ivf binary
+*.hca binary
+*.zip binary
+*.tar.gz binary
+*.tar.xz binary
