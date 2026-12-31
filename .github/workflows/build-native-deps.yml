@@ -1,0 +1,858 @@
+name: Build Native Dependencies
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Immutable GitHub Release tag (default: native-deps-YYYY.MM.DD)"
+        required: false
+        default: ""
+        type: string
+      ffmpeg_ref:
+        description: "FFmpeg git commit SHA, tag, or branch (>= 9ced9e345c for -timestamp_scale)"
+        required: false
+        default: "a838fb300cea0cccba3acf7fe557bd6780aeb1fe"
+        type: string
+      publish_release:
+        description: "Publish an immutable GitHub Release with binaries, corresponding source, and licenses"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: "26.0"
+  X265_VERSION: "4.2"
+  LIBVPX_VERSION: "1.17.0"
+  OPUS_VERSION: "1.6.1"
+  FREETYPE_VERSION: "2.14.3"
+  HARFBUZZ_VERSION: "15.2.0"
+  FRIBIDI_VERSION: "1.0.18"
+  LIBUNIBREAK_VERSION: "8.0.1"
+  LIBASS_VERSION: "0.17.5"
+
+jobs:
+  build-native-deps:
+    name: Build arm64 Static FFmpeg & HarfBuzzSubset.xcframework
+    runs-on: macos-26
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools only (no media libraries)
+        run: |
+          set -euo pipefail
+          brew update
+          brew install cmake ninja meson pkg-config
+
+      - name: Resolve release metadata and FFmpeg commit SHA
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_FFMPEG_REF: ${{ inputs.ffmpeg_ref }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "${INPUT_TAG}" ]]; then
+            RELEASE_TAG="${INPUT_TAG}"
+          else
+            RELEASE_TAG="native-deps-$(date -u +%Y.%m.%d)"
+          fi
+
+          if [[ ! "${RELEASE_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid release_tag '${RELEASE_TAG}'. Use only [A-Za-z0-9._-]."
+            exit 1
+          fi
+
+          if [[ "${PUBLISH_RELEASE}" == "true" ]]; then
+            if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+              echo "::error::Release '${RELEASE_TAG}' already exists. Native dependency releases are immutable; pick a new tag."
+              exit 1
+            fi
+          fi
+
+          # Resolve ffmpeg_ref to an exact 40-char commit SHA so manifest and corresponding source are immutable.
+          if [[ "${INPUT_FFMPEG_REF}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            FFMPEG_SHA="${INPUT_FFMPEG_REF}"
+          else
+            FFMPEG_SHA="$(
+              curl -fsSL \
+                -H "Accept: application/vnd.github+json" \
+                -H "User-Agent: charlotte-macos-native-deps" \
+                "https://api.github.com/repos/FFmpeg/FFmpeg/commits/${INPUT_FFMPEG_REF}" \
+                | python3 -c 'import json, sys; print(json.load(sys.stdin)["sha"])'
+            )"
+          fi
+
+          if [[ ! "${FFMPEG_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::Failed to resolve FFmpeg ref '${INPUT_FFMPEG_REF}' to a 40-char SHA."
+            exit 1
+          fi
+
+          WORK_ROOT="${RUNNER_TEMP}/charlotte-native-deps"
+          rm -rf "${WORK_ROOT}"
+          mkdir -p "${WORK_ROOT}"/{tarballs,src,build,prefix,hb-subset-prefix,hb-subset-stage,dist,licenses,corresponding-source}
+
+          {
+            echo "release_tag=${RELEASE_TAG}"
+            echo "ffmpeg_sha=${FFMPEG_SHA}"
+            echo "work_root=${WORK_ROOT}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Release tag: ${RELEASE_TAG}"
+          echo "FFmpeg ref:  ${INPUT_FFMPEG_REF} -> ${FFMPEG_SHA}"
+          echo "Host arch:   $(uname -m), Darwin $(uname -r)"
+          echo "Xcode:       $(xcodebuild -version | tr '\n' ' ')"
+
+      - name: Download pinned upstream source tarballs
+        env:
+          WORK_ROOT: ${{ steps.meta.outputs.work_root }}
+          FFMPEG_SHA: ${{ steps.meta.outputs.ffmpeg_sha }}
+        run: |
+          set -euo pipefail
+          TARBALLS="${WORK_ROOT}/tarballs"
+
+          download() {
+            local url="$1"
+            local out="$2"
+            local fallback="${3:-}"
+            echo "Downloading ${out##*/} from ${url}"
+            if ! curl -fsSL --retry 4 --retry-delay 3 -o "${out}" "${url}"; then
+              if [[ -n "${fallback}" ]]; then
+                echo "Primary URL failed; trying fallback ${fallback}"
+                curl -fsSL --retry 4 --retry-delay 3 -o "${out}" "${fallback}"
+              else
+                return 1
+              fi
+            fi
+          }
+
+          download \
+            "https://github.com/FFmpeg/FFmpeg/archive/${FFMPEG_SHA}.tar.gz" \
+            "${TARBALLS}/ffmpeg-${FFMPEG_SHA}.tar.gz"
+          download \
+            "https://bitbucket.org/multicoreware/x265_git/downloads/x265_${X265_VERSION}.tar.gz" \
+            "${TARBALLS}/x265_${X265_VERSION}.tar.gz" \
+            "https://bitbucket.org/multicoreware/x265_git/get/${X265_VERSION}.tar.gz"
+          download \
+            "https://github.com/webmproject/libvpx/archive/refs/tags/v${LIBVPX_VERSION}.tar.gz" \
+            "${TARBALLS}/libvpx-v${LIBVPX_VERSION}.tar.gz"
+          download \
+            "https://downloads.xiph.org/releases/opus/opus-${OPUS_VERSION}.tar.gz" \
+            "${TARBALLS}/opus-${OPUS_VERSION}.tar.gz"
+          download \
+            "https://download.savannah.gnu.org/releases/freetype/freetype-${FREETYPE_VERSION}.tar.gz" \
+            "${TARBALLS}/freetype-${FREETYPE_VERSION}.tar.gz" \
+            "https://downloads.sourceforge.net/project/freetype/freetype2/${FREETYPE_VERSION}/freetype-${FREETYPE_VERSION}.tar.gz"
+          download \
+            "https://github.com/harfbuzz/harfbuzz/releases/download/${HARFBUZZ_VERSION}/harfbuzz-${HARFBUZZ_VERSION}.tar.xz" \
+            "${TARBALLS}/harfbuzz-${HARFBUZZ_VERSION}.tar.xz"
+          download \
+            "https://github.com/fribidi/fribidi/releases/download/v${FRIBIDI_VERSION}/fribidi-${FRIBIDI_VERSION}.tar.xz" \
+            "${TARBALLS}/fribidi-${FRIBIDI_VERSION}.tar.xz"
+          download \
+            "https://github.com/adah1972/libunibreak/releases/download/libunibreak_${LIBUNIBREAK_VERSION//./_}/libunibreak-${LIBUNIBREAK_VERSION}.tar.gz" \
+            "${TARBALLS}/libunibreak-${LIBUNIBREAK_VERSION}.tar.gz"
+          download \
+            "https://github.com/libass/libass/releases/download/${LIBASS_VERSION}/libass-${LIBASS_VERSION}.tar.xz" \
+            "${TARBALLS}/libass-${LIBASS_VERSION}.tar.xz"
+
+          (cd "${TARBALLS}" && shasum -a 256 -- * > "${WORK_ROOT}/corresponding-source/SOURCE_SHA256SUMS.txt")
+          cat "${WORK_ROOT}/corresponding-source/SOURCE_SHA256SUMS.txt"
+
+          extract() {
+            local archive="$1"
+            local dest="$2"
+            mkdir -p "${dest}"
+            tar -xf "${archive}" --strip-components=1 -C "${dest}"
+          }
+
+          SRC="${WORK_ROOT}/src"
+          extract "${TARBALLS}/ffmpeg-${FFMPEG_SHA}.tar.gz" "${SRC}/ffmpeg"
+          extract "${TARBALLS}/x265_${X265_VERSION}.tar.gz" "${SRC}/x265"
+          extract "${TARBALLS}/libvpx-v${LIBVPX_VERSION}.tar.gz" "${SRC}/libvpx"
+          extract "${TARBALLS}/opus-${OPUS_VERSION}.tar.gz" "${SRC}/opus"
+          extract "${TARBALLS}/freetype-${FREETYPE_VERSION}.tar.gz" "${SRC}/freetype"
+          extract "${TARBALLS}/harfbuzz-${HARFBUZZ_VERSION}.tar.xz" "${SRC}/harfbuzz"
+          extract "${TARBALLS}/fribidi-${FRIBIDI_VERSION}.tar.xz" "${SRC}/fribidi"
+          extract "${TARBALLS}/libunibreak-${LIBUNIBREAK_VERSION}.tar.gz" "${SRC}/libunibreak"
+          extract "${TARBALLS}/libass-${LIBASS_VERSION}.tar.xz" "${SRC}/libass"
+
+      - name: Build 8 minimal static arm64 dependencies for FFmpeg
+        env:
+          WORK_ROOT: ${{ steps.meta.outputs.work_root }}
+        run: |
+          set -euo pipefail
+
+          SRC="${WORK_ROOT}/src"
+          BUILD="${WORK_ROOT}/build"
+          PREFIX="${WORK_ROOT}/prefix"
+          JOBS="$(sysctl -n hw.ncpu)"
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+
+          export SDKROOT
+          export MACOSX_DEPLOYMENT_TARGET="26.0"
+          export CC="clang"
+          export CXX="clang++"
+          export CFLAGS="-arch arm64 -mmacosx-version-min=26.0 -O2 -I${PREFIX}/include"
+          export CXXFLAGS="-arch arm64 -mmacosx-version-min=26.0 -O2 -I${PREFIX}/include"
+          export LDFLAGS="-arch arm64 -mmacosx-version-min=26.0 -L${PREFIX}/lib"
+          # Completely isolate pkg-config from Homebrew /usr/local /opt/homebrew
+          export PKG_CONFIG_LIBDIR="${PREFIX}/lib/pkgconfig"
+          export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig"
+
+          echo "=== [1/8] Building libx265 ${X265_VERSION} (8-bit + 10-bit multi-lib static) ==="
+          X265_COMMON_CMAKE=(
+            -G Ninja
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_OSX_ARCHITECTURES=arm64
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0
+            -DCMAKE_INSTALL_PREFIX="${PREFIX}"
+            -DENABLE_SHARED=OFF
+            -DENABLE_CLI=OFF
+            -DENABLE_SVE=OFF
+            -DENABLE_SVE2=OFF
+            -DENABLE_SVE2_BITPERM=OFF
+            -DAARCH64_RUNTIME_CPU_DETECT=ON
+          )
+
+          cmake -S "${SRC}/x265/source" -B "${BUILD}/x265-10bit" \
+            "${X265_COMMON_CMAKE[@]}" \
+            -DHIGH_BIT_DEPTH=ON \
+            -DEXPORT_C_API=OFF
+          cmake --build "${BUILD}/x265-10bit" --parallel "${JOBS}"
+
+          mkdir -p "${BUILD}/x265-8bit"
+          cp "${BUILD}/x265-10bit/libx265.a" "${BUILD}/x265-8bit/libx265_main10.a"
+
+          cmake -S "${SRC}/x265/source" -B "${BUILD}/x265-8bit" \
+            "${X265_COMMON_CMAKE[@]}" \
+            -DEXTRA_LIB="x265_main10.a" \
+            -DEXTRA_LINK_FLAGS="-L${BUILD}/x265-8bit" \
+            -DLINKED_10BIT=ON
+          cmake --build "${BUILD}/x265-8bit" --parallel "${JOBS}"
+          cmake --install "${BUILD}/x265-8bit"
+
+          # Merge 8-bit and 10-bit static archives into a single libx265.a
+          libtool -static -o "${PREFIX}/lib/libx265.a" \
+            "${BUILD}/x265-8bit/libx265.a" \
+            "${BUILD}/x265-10bit/libx265.a"
+
+          if [[ ! -f "${PREFIX}/lib/pkgconfig/x265.pc" ]]; then
+            mkdir -p "${PREFIX}/lib/pkgconfig"
+            cat > "${PREFIX}/lib/pkgconfig/x265.pc" <<EOF
+          prefix=${PREFIX}
+          exec_prefix=\${prefix}
+          libdir=\${exec_prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: x265
+          Description: H.265/HEVC video encoder
+          Version: ${X265_VERSION}
+          Libs: -L\${libdir} -lx265
+          Libs.private: -lc++ -lm
+          Cflags: -I\${includedir}
+          EOF
+          fi
+
+          # Ensure Libs.private has -lc++ and no stray unmerged x265_main10.a reference
+          python3 - "${PREFIX}/lib/pkgconfig/x265.pc" <<'PY'
+          import pathlib, sys
+          pc = pathlib.Path(sys.argv[1])
+          lines = []
+          for line in pc.read_text().splitlines():
+              if line.startswith("Libs.private:"):
+                  tokens = [t for t in line.split(":", 1)[1].split() if "x265_main10" not in t]
+                  if "-lc++" not in tokens:
+                      tokens.append("-lc++")
+                  line = "Libs.private: " + " ".join(tokens)
+              lines.append(line)
+          pc.write_text("\n".join(lines) + "\n")
+          PY
+          cat "${PREFIX}/lib/pkgconfig/x265.pc"
+
+          echo "=== [2/8] Building libvpx ${LIBVPX_VERSION} (8-bit VP9 encoder, static) ==="
+          DARWIN_MAJOR="$(uname -r | cut -d. -f1)"
+          VPX_TARGET="arm64-darwin${DARWIN_MAJOR}-gcc"
+          if ! grep -q "${VPX_TARGET}" "${SRC}/libvpx/configure"; then
+            VPX_TARGET="$(grep -oE 'arm64-darwin[0-9]+-gcc' "${SRC}/libvpx/configure" | sort -V | tail -n 1)"
+          fi
+          echo "Selected libvpx target: ${VPX_TARGET}"
+
+          mkdir -p "${BUILD}/libvpx"
+          (
+            cd "${BUILD}/libvpx"
+            "${SRC}/libvpx/configure" \
+              --target="${VPX_TARGET}" \
+              --prefix="${PREFIX}" \
+              --enable-static \
+              --disable-shared \
+              --disable-examples \
+              --disable-tools \
+              --disable-docs \
+              --disable-unit-tests \
+              --disable-vp8 \
+              --disable-vp9-decoder \
+              --disable-vp9-highbitdepth \
+              --enable-vp9-encoder \
+              --enable-pic
+            make -j"${JOBS}"
+            make install
+          )
+
+          echo "=== [3/8] Building opus ${OPUS_VERSION} (static) ==="
+          meson setup "${BUILD}/opus" "${SRC}/opus" \
+            --prefix="${PREFIX}" \
+            --buildtype=release \
+            -Ddefault_library=static \
+            -Dtests=disabled \
+            -Ddocs=disabled \
+            -Dextra-programs=disabled
+          ninja -C "${BUILD}/opus" -j"${JOBS}" install
+
+          echo "=== [4/8] Building freetype ${FREETYPE_VERSION} (GPL-2.0-or-later elected, static) ==="
+          meson setup "${BUILD}/freetype" "${SRC}/freetype" \
+            --prefix="${PREFIX}" \
+            --buildtype=release \
+            -Ddefault_library=static \
+            -Dzlib=system \
+            -Dbzip2=disabled \
+            -Dpng=disabled \
+            -Dbrotli=disabled \
+            -Dharfbuzz=disabled \
+            -Dtests=disabled
+          ninja -C "${BUILD}/freetype" -j"${JOBS}" install
+
+          echo "=== [5/8] Building harfbuzz ${HARFBUZZ_VERSION} for libass (no glib/icu/cairo, static) ==="
+          meson setup "${BUILD}/harfbuzz-libass" "${SRC}/harfbuzz" \
+            --prefix="${PREFIX}" \
+            --buildtype=release \
+            -Ddefault_library=static \
+            -Dfreetype=enabled \
+            -Dglib=disabled \
+            -Dgobject=disabled \
+            -Dcairo=disabled \
+            -Dchafa=disabled \
+            -Dpng=disabled \
+            -Dzlib=disabled \
+            -Dicu=disabled \
+            -Dgraphite=disabled \
+            -Dgraphite2=disabled \
+            -Dcoretext=disabled \
+            -Draster=disabled \
+            -Dvector=disabled \
+            -Dgpu=disabled \
+            -Dsubset=disabled \
+            -Dintrospection=disabled \
+            -Dtests=disabled \
+            -Dutilities=disabled \
+            -Ddocs=disabled
+          ninja -C "${BUILD}/harfbuzz-libass" -j"${JOBS}" install
+
+          echo "=== [6/8] Building fribidi ${FRIBIDI_VERSION} (static) ==="
+          meson setup "${BUILD}/fribidi" "${SRC}/fribidi" \
+            --prefix="${PREFIX}" \
+            --buildtype=release \
+            -Ddefault_library=static \
+            -Ddocs=false \
+            -Dbin=false \
+            -Dtests=false
+          ninja -C "${BUILD}/fribidi" -j"${JOBS}" install
+
+          echo "=== [7/8] Building libunibreak ${LIBUNIBREAK_VERSION} (static) ==="
+          mkdir -p "${BUILD}/libunibreak"
+          (
+            cd "${BUILD}/libunibreak"
+            "${SRC}/libunibreak/configure" \
+              --prefix="${PREFIX}" \
+              --enable-static \
+              --disable-shared
+            make -j"${JOBS}"
+            make install
+          )
+
+          echo "=== [8/8] Building libass ${LIBASS_VERSION} (CoreText only, zero Fontconfig, static) ==="
+          meson setup "${BUILD}/libass" "${SRC}/libass" \
+            --prefix="${PREFIX}" \
+            --buildtype=release \
+            -Ddefault_library=static \
+            -Dfontconfig=disabled \
+            -Ddirectwrite=disabled \
+            -Dcoretext=enabled \
+            -Dlibunibreak=enabled \
+            -Drequire-system-font-provider=true \
+            -Dtest=disabled \
+            -Dcompare=disabled \
+            -Dprofile=disabled \
+            -Dfuzz=disabled \
+            -Dcheckasm=disabled
+          ninja -C "${BUILD}/libass" -j"${JOBS}" install
+
+          echo "=== Verifying pkg-config static flags for libass ==="
+          ASS_LIBS="$(pkg-config --static --libs libass)"
+          echo "libass static libs: ${ASS_LIBS}"
+          if grep -qi "fontconfig" <<< "${ASS_LIBS}"; then
+            echo "::error::libass unexpectedly links fontconfig!"
+            exit 1
+          fi
+
+      - name: Build minimal static arm64 FFmpeg
+        env:
+          WORK_ROOT: ${{ steps.meta.outputs.work_root }}
+        run: |
+          set -euo pipefail
+
+          SRC="${WORK_ROOT}/src"
+          BUILD="${WORK_ROOT}/build"
+          PREFIX="${WORK_ROOT}/prefix"
+          JOBS="$(sysctl -n hw.ncpu)"
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+
+          export SDKROOT
+          export MACOSX_DEPLOYMENT_TARGET="26.0"
+          export PKG_CONFIG_LIBDIR="${PREFIX}/lib/pkgconfig"
+          export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig"
+
+          mkdir -p "${BUILD}/ffmpeg"
+          cd "${BUILD}/ffmpeg"
+
+          "${SRC}/ffmpeg/configure" \
+            --prefix="${PREFIX}" \
+            --arch=arm64 \
+            --cc=clang \
+            --cxx=clang++ \
+            --pkg-config=pkg-config \
+            --pkg-config-flags="--static" \
+            --extra-cflags="-arch arm64 -mmacosx-version-min=26.0 -I${PREFIX}/include" \
+            --extra-cxxflags="-arch arm64 -mmacosx-version-min=26.0 -I${PREFIX}/include" \
+            --extra-ldflags="-arch arm64 -mmacosx-version-min=26.0 -L${PREFIX}/lib" \
+            --extra-libs="-lpthread -lm -lc++" \
+            --enable-gpl \
+            --disable-everything \
+            --disable-network \
+            --disable-autodetect \
+            --disable-doc \
+            --disable-ffplay \
+            --disable-ffprobe \
+            --disable-debug \
+            --disable-shared \
+            --enable-static \
+            --enable-pthreads \
+            --enable-neon \
+            --enable-zlib \
+            --enable-iconv \
+            --enable-libx265 \
+            --enable-libvpx \
+            --enable-libopus \
+            --enable-libass \
+            --enable-demuxer=hca,yuv4mpegpipe,ivf,matroska,flac,ass,mov \
+            --enable-parser=vp9,opus,hevc \
+            --enable-muxer=matroska,flac,rawvideo,ivf,yuv4mpegpipe,null \
+            --enable-decoder=hca,rawvideo,flac,vp9,hevc \
+            --enable-encoder=flac,libx265,libvpx_vp9,libopus,rawvideo,wrapped_avframe \
+            --enable-protocol=file,pipe \
+            --enable-filter=aresample,scale,ass,adelay,amix,setparams,format
+
+          make -j"${JOBS}" ffmpeg
+          strip -x "${BUILD}/ffmpeg/ffmpeg"
+          install -m 0755 "${BUILD}/ffmpeg/ffmpeg" "${WORK_ROOT}/dist/ffmpeg"
+
+      - name: Verify FFmpeg binary architecture, linkage purity, and codecs
+        env:
+          WORK_ROOT: ${{ steps.meta.outputs.work_root }}
+        run: |
+          set -euo pipefail
+          BIN="${WORK_ROOT}/dist/ffmpeg"
+
+          echo "=== 1. Architecture check (arm64 only) ==="
+          ARCHS="$(lipo -archs "${BIN}")"
+          echo "lipo -archs: ${ARCHS}"
+          if [[ "${ARCHS}" != "arm64" ]]; then
+            echo "::error::Expected arm64-only binary, got '${ARCHS}'"
+            exit 1
+          fi
+
+          echo "=== 2. Dynamic linkage purity (Apple system libs only) ==="
+          OTOOL_OUT="$(otool -L "${BIN}")"
+          echo "${OTOOL_OUT}"
+          if grep -qE '(/opt/homebrew/|/usr/local/|/Users/|/nix/)' <<< "${OTOOL_OUT}"; then
+            echo "::error::FFmpeg links non-system dynamic libraries!"
+            exit 1
+          fi
+          BAD_LIBS="$(awk 'NR > 1 {print $1}' <<< "${OTOOL_OUT}" | grep -vE '^(/System/Library/|/usr/lib/)' || true)"
+          if [[ -n "${BAD_LIBS}" ]]; then
+            echo "::error::Unexpected dynamic library linkage: ${BAD_LIBS}"
+            exit 1
+          fi
+
+          echo "=== 3. CoreText presence and zero Fontconfig symbols ==="
+          NM_OUT="$(nm -u "${BIN}")"
+          if grep -q '_FcConfig' <<< "${NM_OUT}"; then
+            echo "::error::Fontconfig symbols leaked into FFmpeg!"
+            exit 1
+          fi
+          if ! grep -q '_CTFont' <<< "${NM_OUT}"; then
+            echo "::error::Expected CoreText symbols not found in FFmpeg!"
+            exit 1
+          fi
+
+          echo "=== 4. License configuration guard (no nonfree / no fontconfig) ==="
+          VER_OUT="$("${BIN}" -version)"
+          echo "${VER_OUT}"
+          if grep -qE -- '--enable-nonfree|--enable-fontconfig' <<< "${VER_OUT}"; then
+            echo "::error::Disallowed configure flag detected in FFmpeg!"
+            exit 1
+          fi
+
+          echo "=== 5. Required decoders, encoders, filters, demuxers, muxers ==="
+          DECODERS="$("${BIN}" -hide_banner -decoders)"
+          for dec in vp9 hca hevc flac rawvideo; do
+            grep -qE "[[:space:]]${dec}[[:space:]]" <<< "${DECODERS}" || { echo "::error::Missing decoder: ${dec}"; exit 1; }
+          done
+
+          ENCODERS="$("${BIN}" -hide_banner -encoders)"
+          for enc in libx265 libvpx-vp9 libopus flac rawvideo; do
+            grep -qE "[[:space:]]${enc}[[:space:]]" <<< "${ENCODERS}" || { echo "::error::Missing encoder: ${enc}"; exit 1; }
+          done
+
+          X265_HELP="$("${BIN}" -hide_banner -h encoder=libx265)"
+          grep -q "yuv420p10le" <<< "${X265_HELP}" || { echo "::error::libx265 missing 10-bit yuv420p10le support!"; exit 1; }
+
+          FILTERS="$("${BIN}" -hide_banner -filters)"
+          for flt in ass amix adelay setparams aresample scale format; do
+            grep -qE "[[:space:]]${flt}[[:space:]]" <<< "${FILTERS}" || { echo "::error::Missing filter: ${flt}"; exit 1; }
+          done
+
+          DEMUXERS="$("${BIN}" -hide_banner -demuxers)"
+          for dmx in hca ivf matroska mov yuv4mpegpipe flac ass; do
+            grep -qE "(^|[[:space:],])${dmx}([[:space:],]|$)" <<< "${DEMUXERS}" || { echo "::error::Missing demuxer: ${dmx}"; exit 1; }
+          done
+
+          MKV_HELP="$("${BIN}" -hide_banner -h muxer=matroska)"
+          grep -q -- "-timestamp_scale" <<< "${MKV_HELP}" || { echo "::error::matroska muxer missing -timestamp_scale option!"; exit 1; }
+
+          echo "=== 6. Functional smoke tests (10-bit libx265 + CoreText ass + -timestamp_scale, VP9 IVF round-trip) ==="
+          SMOKE="${WORK_ROOT}/smoke"
+          mkdir -p "${SMOKE}"
+
+          cat > "${SMOKE}/test.ass" <<'EOF'
+          [Script Info]
+          ScriptType: v4.00+
+          PlayResX: 64
+          PlayResY: 64
+
+          [V4+ Styles]
+          Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+          Style: Default,Helvetica,12,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,4,4,4,1
+
+          [Events]
+          Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+          Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Test
+          EOF
+
+          # Two 64x64 yuv420p frames = 2 * (64*64*3/2) = 12288 bytes
+          dd if=/dev/zero bs=12288 count=1 2>/dev/null \
+            | FONTCONFIG_FILE=/nonexistent "${BIN}" -v error -y \
+                -f rawvideo -pix_fmt yuv420p -s 64x64 -r 24 -i pipe:0 \
+                -vf "ass=filename=${SMOKE}/test.ass,format=yuv420p10le" \
+                -c:v libx265 -profile:v main10 -preset ultrafast -crf 28 \
+                -timestamp_scale 1000000 -f matroska "${SMOKE}/hevc10.mkv"
+
+          "${BIN}" -v error -i "${SMOKE}/hevc10.mkv" -f null -
+
+          # VP9 encode -> IVF -> VP9 decode smoke test
+          dd if=/dev/zero bs=12288 count=1 2>/dev/null \
+            | "${BIN}" -v error -y \
+                -f rawvideo -pix_fmt yuv420p -s 64x64 -r 24 -i pipe:0 \
+                -c:v libvpx-vp9 -b:v 100k -f ivf "${SMOKE}/vp9.ivf"
+
+          "${BIN}" -v error -i "${SMOKE}/vp9.ivf" -f rawvideo -pix_fmt yuv420p16le - > /dev/null
+
+          echo "All FFmpeg checks and functional smoke tests passed."
+          ls -lh "${BIN}"
+
+      - name: Build FreeType-free HarfBuzzSubset.xcframework
+        env:
+          WORK_ROOT: ${{ steps.meta.outputs.work_root }}
+        run: |
+          set -euo pipefail
+
+          SRC="${WORK_ROOT}/src/harfbuzz"
+          BUILD="${WORK_ROOT}/build/harfbuzz-subset"
+          HB_PREFIX="${WORK_ROOT}/hb-subset-prefix"
+          STAGE="${WORK_ROOT}/hb-subset-stage"
+          DIST="${WORK_ROOT}/dist"
+          JOBS="$(sysctl -n hw.ncpu)"
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+
+          export SDKROOT
+          export MACOSX_DEPLOYMENT_TARGET="26.0"
+          export CC="clang"
+          export CXX="clang++"
+          export CFLAGS="-arch arm64 -mmacosx-version-min=26.0 -O2"
+          export CXXFLAGS="-arch arm64 -mmacosx-version-min=26.0 -O2"
+          export LDFLAGS="-arch arm64 -mmacosx-version-min=26.0"
+          export PKG_CONFIG_LIBDIR="${HB_PREFIX}/lib/pkgconfig"
+          export PKG_CONFIG_PATH="${HB_PREFIX}/lib/pkgconfig"
+
+          meson setup "${BUILD}" "${SRC}" \
+            --prefix="${HB_PREFIX}" \
+            --buildtype=release \
+            -Ddefault_library=static \
+            -Dfreetype=disabled \
+            -Dglib=disabled \
+            -Dgobject=disabled \
+            -Dcairo=disabled \
+            -Dchafa=disabled \
+            -Dpng=disabled \
+            -Dzlib=disabled \
+            -Dicu=disabled \
+            -Dgraphite=disabled \
+            -Dgraphite2=disabled \
+            -Dcoretext=disabled \
+            -Draster=disabled \
+            -Dvector=disabled \
+            -Dgpu=disabled \
+            -Dsubset=enabled \
+            -Dintrospection=disabled \
+            -Dtests=disabled \
+            -Dutilities=disabled \
+            -Ddocs=disabled
+
+          ninja -C "${BUILD}" -j"${JOBS}" install
+
+          mkdir -p "${STAGE}/Headers"
+          libtool -static -o "${STAGE}/libHarfBuzzSubset.a" \
+            "${HB_PREFIX}/lib/libharfbuzz.a" \
+            "${HB_PREFIX}/lib/libharfbuzz-subset.a"
+
+          echo "=== Verifying HarfBuzzSubset static archive ==="
+          ARCHS="$(lipo -archs "${STAGE}/libHarfBuzzSubset.a")"
+          echo "lipo -archs: ${ARCHS}"
+          if [[ "${ARCHS}" != "arm64" ]]; then
+            echo "::error::Expected arm64-only libHarfBuzzSubset.a, got '${ARCHS}'"
+            exit 1
+          fi
+
+          FT_SYMS="$(nm -u "${STAGE}/libHarfBuzzSubset.a" | grep -E '(^|[[:space:]])_?FT_' || true)"
+          if [[ -n "${FT_SYMS}" ]]; then
+            echo "::error::Found unexpected FreeType symbols in libHarfBuzzSubset.a:"
+            echo "${FT_SYMS}"
+            exit 1
+          fi
+          echo "Confirmed ZERO _FT_* undefined symbols in libHarfBuzzSubset.a."
+
+          cp "${HB_PREFIX}"/include/harfbuzz/*.h "${STAGE}/Headers/"
+          if [[ -f "${STAGE}/Headers/hb-ft.h" ]]; then
+            echo "::error::hb-ft.h should not be installed when FreeType is disabled!"
+            exit 1
+          fi
+          for req_hdr in hb.h hb-ot.h hb-subset.h; do
+            test -f "${STAGE}/Headers/${req_hdr}" || { echo "::error::Missing required header ${req_hdr}"; exit 1; }
+          done
+
+          cat > "${STAGE}/Headers/module.modulemap" <<'EOF'
+          module HarfBuzzSubset {
+              header "hb.h"
+              header "hb-ot.h"
+              header "hb-subset.h"
+              export *
+              link "c++"
+          }
+          EOF
+
+          xcodebuild -create-xcframework \
+            -library "${STAGE}/libHarfBuzzSubset.a" \
+            -headers "${STAGE}/Headers" \
+            -output "${DIST}/HarfBuzzSubset.xcframework"
+
+          echo "=== Smoke-testing HarfBuzzSubset link & Swift module import ==="
+          HB_SMOKE="${WORK_ROOT}/hb-smoke"
+          mkdir -p "${HB_SMOKE}"
+          cat > "${HB_SMOKE}/test.swift" <<'EOF'
+          import HarfBuzzSubset
+
+          guard let input = hb_subset_input_create_or_fail() else {
+              fatalError("hb_subset_input_create_or_fail returned nil")
+          }
+          if let subsetFace = hb_subset_or_fail(hb_face_get_empty(), input) {
+              hb_face_destroy(subsetFace)
+          }
+          hb_subset_input_destroy(input)
+          print("HarfBuzzSubset Swift smoke test OK:", String(cString: hb_version_string()))
+          EOF
+
+          XC_SLICE="$(find "${DIST}/HarfBuzzSubset.xcframework" -maxdepth 1 -type d -name 'macos-*' | head -n 1)"
+          swiftc \
+            -target arm64-apple-macos26.0 \
+            -I "${XC_SLICE}/Headers" \
+            -L "${XC_SLICE}" \
+            -lHarfBuzzSubset \
+            -lc++ \
+            "${HB_SMOKE}/test.swift" \
+            -o "${HB_SMOKE}/hb_test"
+          "${HB_SMOKE}/hb_test"
+
+      - name: Package binaries, GPL-3.0 corresponding source, licenses, and checksums
+        env:
+          WORK_ROOT: ${{ steps.meta.outputs.work_root }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          FFMPEG_SHA: ${{ steps.meta.outputs.ffmpeg_sha }}
+        run: |
+          set -euo pipefail
+
+          SRC="${WORK_ROOT}/src"
+          DIST="${WORK_ROOT}/dist"
+          LIC="${WORK_ROOT}/licenses"
+          CORR="${WORK_ROOT}/corresponding-source"
+          OUT="${WORK_ROOT}/release"
+          mkdir -p "${OUT}"
+
+          # 1. Binary archives
+          tar -cJf "${OUT}/ffmpeg-macos-arm64.tar.xz" -C "${DIST}" ffmpeg
+          tar -cJf "${OUT}/HarfBuzzSubset.xcframework.tar.xz" -C "${DIST}" HarfBuzzSubset.xcframework
+
+          # 2. Upstream licenses archive
+          mkdir -p "${LIC}"/{ffmpeg,x265,libvpx,opus,freetype,harfbuzz,fribidi,libunibreak,libass}
+          cp "${SRC}/ffmpeg/LICENSE.md" "${LIC}/ffmpeg/"
+          for f in COPYING.GPLv2 COPYING.GPLv3 COPYING.LGPLv2.1; do
+            if [[ -f "${SRC}/ffmpeg/${f}" ]]; then
+              cp "${SRC}/ffmpeg/${f}" "${LIC}/ffmpeg/"
+            fi
+          done
+          cp "${SRC}/x265/COPYING" "${LIC}/x265/"
+          cp "${SRC}/libvpx/LICENSE" "${SRC}/libvpx/PATENTS" "${LIC}/libvpx/"
+          cp "${SRC}/opus/COPYING" "${LIC}/opus/"
+          cp "${SRC}/freetype/LICENSE.TXT" "${SRC}/freetype/docs/GPLv2.TXT" "${LIC}/freetype/"
+          cat > "${LIC}/freetype/LICENSE_ELECTION.txt" <<'EOF'
+          FreeType License Election for Charlotte for macOS
+
+          FreeType is dual-licensed under the FreeType License (FTL) and the GNU General
+          Public License version 2 or later (GPL-2.0-or-later).
+
+          Charlotte for macOS explicitly elects GPL-2.0-or-later (docs/GPLv2.TXT) — NOT
+          the FreeType License (FTL) — to maintain strict compatibility with GPL-licensed
+          FFmpeg and GPL-3.0-only distribution.
+          EOF
+          cp "${SRC}/harfbuzz/COPYING" "${LIC}/harfbuzz/"
+          cp "${SRC}/fribidi/COPYING" "${LIC}/fribidi/"
+          cp "${SRC}/libunibreak/LICENCE" "${LIC}/libunibreak/"
+          cp "${SRC}/libass/COPYING" "${LIC}/libass/"
+
+          tar -czf "${OUT}/licenses.tar.gz" -C "${LIC}" .
+
+          # 3. Corresponding Source archive (GPL-3.0 Section 6(d))
+          mkdir -p "${CORR}/tarballs"
+          cp "${WORK_ROOT}/tarballs/"* "${CORR}/tarballs/"
+          cp ".github/workflows/build-native-deps.yml" "${CORR}/build-native-deps.yml"
+          cp "LICENSE" "${CORR}/LICENSE"
+
+          python3 - "${CORR}/BUILD_MANIFEST.json" <<'PY'
+          import json, os, platform, subprocess, sys
+          from datetime import datetime, timezone
+
+          manifest = {
+              "release_tag": os.environ["RELEASE_TAG"],
+              "built_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "runner_os": platform.platform(),
+              "deployment_target": os.environ["MACOSX_DEPLOYMENT_TARGET"],
+              "architecture": "arm64",
+              "xcode_version": subprocess.check_output(["xcodebuild", "-version"], text=True).strip(),
+              "components": {
+                  "ffmpeg": {"ref": os.environ["FFMPEG_SHA"], "license": "GPL-2.0-or-later"},
+                  "x265": {"version": os.environ["X265_VERSION"], "license": "GPL-2.0-or-later"},
+                  "libvpx": {"version": os.environ["LIBVPX_VERSION"], "license": "BSD-3-Clause + PATENTS"},
+                  "opus": {"version": os.environ["OPUS_VERSION"], "license": "BSD-3-Clause"},
+                  "freetype": {"version": os.environ["FREETYPE_VERSION"], "license": "GPL-2.0-or-later (elected; not FTL)"},
+                  "harfbuzz": {"version": os.environ["HARFBUZZ_VERSION"], "license": "MIT"},
+                  "fribidi": {"version": os.environ["FRIBIDI_VERSION"], "license": "LGPL-2.1-or-later"},
+                  "libunibreak": {"version": os.environ["LIBUNIBREAK_VERSION"], "license": "Zlib"},
+                  "libass": {"version": os.environ["LIBASS_VERSION"], "license": "ISC"},
+              },
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2)
+              fh.write("\n")
+          PY
+
+          tar -czf "${OUT}/corresponding-source.tar.gz" -C "${CORR}" .
+
+          # 4. SHA-256 checksums
+          (
+            cd "${OUT}"
+            shasum -a 256 \
+              ffmpeg-macos-arm64.tar.xz \
+              HarfBuzzSubset.xcframework.tar.xz \
+              corresponding-source.tar.gz \
+              licenses.tar.gz \
+              > SHA256SUMS.txt
+          )
+
+          echo "=== Release artifacts ==="
+          ls -lh "${OUT}"
+          echo "=== SHA256SUMS.txt ==="
+          cat "${OUT}/SHA256SUMS.txt"
+
+          FFMPEG_SHA256="$(awk '$2 == "ffmpeg-macos-arm64.tar.xz" {print $1}' "${OUT}/SHA256SUMS.txt")"
+          HB_SHA256="$(awk '$2 == "HarfBuzzSubset.xcframework.tar.xz" {print $1}' "${OUT}/SHA256SUMS.txt")"
+
+          cat > "${WORK_ROOT}/RELEASE_NOTES.md" <<EOF
+          ## Native Dependencies (${RELEASE_TAG})
+
+          Prebuilt \`arm64\` macOS 26.0+ static media toolchain for **Charlotte for macOS**, built directly by GitHub Actions (\`macos-26\`) with zero Homebrew dynamic links and paired with its complete GPL-3.0 Section 6(d) Corresponding Source archive.
+
+          ### Included Archives
+
+          - \`ffmpeg-macos-arm64.tar.xz\` — Minimal static \`arm64\` \`ffmpeg\` (FFmpeg \`${FFMPEG_SHA:0:12}\`, VP9 & HEVC decoders, 8+10-bit \`libx265\` \`${X265_VERSION}\`, 8-bit \`libvpx\` \`${LIBVPX_VERSION}\`, \`opus\` \`${OPUS_VERSION}\`, CoreText-only \`libass\` \`${LIBASS_VERSION}\` with \`libunibreak\` \`${LIBUNIBREAK_VERSION}\`, \`fribidi\` \`${FRIBIDI_VERSION}\`, \`harfbuzz\` \`${HARFBUZZ_VERSION}\`, \`freetype\` \`${FREETYPE_VERSION}\` under \`GPL-2.0-or-later\`, \`-timestamp_scale\` support).
+          - \`HarfBuzzSubset.xcframework.tar.xz\` — Standalone FreeType-free \`arm64\` \`HarfBuzzSubset.xcframework\` (\`harfbuzz\` \`${HARFBUZZ_VERSION}\`, verified zero \`_FT_*\` symbols).
+          - \`corresponding-source.tar.gz\` — Complete pinned upstream source tarballs, workflow build recipe, and \`BUILD_MANIFEST.json\` (GPL-3.0 §6(d)).
+          - \`licenses.tar.gz\` — Verbatim upstream \`LICENSE\`/\`COPYING\`/\`PATENTS\` notices and FreeType \`GPL-2.0-or-later\` election.
+          - \`SHA256SUMS.txt\` — SHA-256 digests for all release archives.
+
+          ### Pinning in \`Config/NativeDeps.env\`
+
+          \`\`\`env
+          NATIVE_DEPS_REPO="${GITHUB_REPOSITORY}"
+          NATIVE_DEPS_TAG="${RELEASE_TAG}"
+          FFMPEG_ARCHIVE="ffmpeg-macos-arm64.tar.xz"
+          FFMPEG_SHA256="${FFMPEG_SHA256}"
+          HARFBUZZ_SUBSET_ARCHIVE="HarfBuzzSubset.xcframework.tar.xz"
+          HARFBUZZ_SUBSET_SHA256="${HB_SHA256}"
+          \`\`\`
+
+          > **Retention policy:** Do not delete this release while any \`Charlotte.app\` build referencing it remains publicly distributed.
+          EOF
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-deps-${{ steps.meta.outputs.release_tag }}
+          path: ${{ steps.meta.outputs.work_root }}/release/*
+          retention-days: 14
+
+      - name: Publish immutable GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          WORK_ROOT: ${{ steps.meta.outputs.work_root }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OUT="${WORK_ROOT}/release"
+          gh release create "${RELEASE_TAG}" \
+            "${OUT}/ffmpeg-macos-arm64.tar.xz" \
+            "${OUT}/HarfBuzzSubset.xcframework.tar.xz" \
+            "${OUT}/corresponding-source.tar.gz" \
+            "${OUT}/licenses.tar.gz" \
+            "${OUT}/SHA256SUMS.txt" \
+            --target "${GITHUB_SHA}" \
+            --title "Native Dependencies (${RELEASE_TAG})" \
+            --notes-file "${WORK_ROOT}/RELEASE_NOTES.md" \
+            --latest=false

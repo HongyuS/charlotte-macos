@@ -1,0 +1,241 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-and-compliance:
+    name: Hygiene, Workflow Syntax & License Checks
+    runs-on: macos-26
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify GPL-3.0 license and third-party notice files
+        run: |
+          set -euo pipefail
+          test -f LICENSE
+          grep -q "GNU GENERAL PUBLIC LICENSE" LICENSE
+          grep -q "Version 3, 29 June 2007" LICENSE
+          test -f THIRD_PARTY_LICENSES/README.md
+          test -f Config/NativeDeps.env
+          test -x Scripts/fetch-native-deps.sh
+
+      - name: Validate GitHub Actions workflow YAML files
+        run: |
+          set -euo pipefail
+          if python3 -c 'import yaml' >/dev/null 2>&1; then
+            python3 - <<'PY'
+          import pathlib, sys
+          import yaml
+
+          workflows = sorted(pathlib.Path(".github/workflows").glob("*.yml"))
+          if not workflows:
+              sys.exit("No workflow files found under .github/workflows/")
+          for wf in workflows:
+              with wf.open("r", encoding="utf-8") as fh:
+                  data = yaml.safe_load(fh)
+              if not isinstance(data, dict) or "jobs" not in data:
+                  sys.exit(f"Invalid workflow structure in {wf}")
+              print(f"YAML OK (PyYAML): {wf}")
+          PY
+          else
+            ruby -ryaml -e '
+              workflows = Dir.glob(".github/workflows/*.yml").sort
+              abort("No workflow files found under .github/workflows/") if workflows.empty?
+              workflows.each do |wf|
+                data = YAML.safe_load(File.read(wf), aliases: true)
+                abort("Invalid workflow structure in #{wf}") unless data.is_a?(Hash) && data.key?("jobs")
+                puts "YAML OK (Ruby Psych): #{wf}"
+              end
+            '
+          fi
+
+      - name: Validate shell scripts with bash -n
+        run: |
+          set -euo pipefail
+          found=0
+          for script in Scripts/*.sh; do
+            [[ -e "${script}" ]] || continue
+            found=1
+            bash -n "${script}"
+            echo "Shell syntax OK: ${script}"
+          done
+          if [[ "${found}" -eq 0 ]]; then
+            echo "No shell scripts found under Scripts/."
+          fi
+
+      - name: Verify public hygiene and zero bundled game assets or signing secrets
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, subprocess, sys
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          errors = []
+
+          forbidden_path_patterns = [
+              (r"(^|/)cards/data/", "Proprietary game name-card assets must not be committed"),
+              (r"(^|/)capture/secrets/", "Game protocol capture secrets must not be committed"),
+              (r"(^|/)Subtitle/", "Game subtitle dumps must not be committed"),
+              (r"(^|/)(keys|recovered_keys)\.json$", "Game decryption key tables must not be committed"),
+              (r"\.(usm|hca|ivf|ttf|otf|npz)$", "Proprietary media/font/texture binary must not be committed"),
+              (r"(^|/)LocalSigning\.xcconfig$", "Local signing override must not be committed"),
+              (r"(^|/)ExportOptions\.plist$", "ExportOptions.plist must not be committed"),
+              (r"\.(p12|cer|der|mobileprovision|provisionprofile|pem)$", "Signing credential/key must not be committed"),
+              (r"^\.agents/skills/", "Apple-exported Xcode skills must not be committed"),
+          ]
+
+          local_path_re = re.compile(r"/Users/[A-Za-z0-9._-]+/")
+
+          for rel in tracked:
+              for pat, reason in forbidden_path_patterns:
+                  if re.search(pat, rel):
+                      errors.append(f"{rel}: {reason}")
+              path = pathlib.Path(rel)
+              if not path.is_file():
+                  continue
+              try:
+                  content = path.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              for lineno, line in enumerate(content.splitlines(), 1):
+                  if local_path_re.search(line):
+                      errors.append(f"{rel}:{lineno}: contains machine-specific /Users/<name>/ path")
+
+          if errors:
+              print("Public hygiene violations detected:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Public hygiene check passed across {len(tracked)} tracked files.")
+          PY
+
+  swift-packages:
+    name: Swift Packages (Swift Testing)
+    # Uses the newest GA Apple Silicon GitHub Actions runner; migrate to macos-27 once GA.
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch pinned native dependencies when configured
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # shellcheck source=Config/NativeDeps.env
+          source Config/NativeDeps.env
+          if [[ -n "${NATIVE_DEPS_TAG:-}" ]]; then
+            Scripts/fetch-native-deps.sh
+          else
+            echo "Skipping native dependency fetch: NATIVE_DEPS_TAG is not pinned yet in Config/NativeDeps.env."
+          fi
+
+      - name: Run SwiftPM package tests
+        run: |
+          set -euo pipefail
+          swift --version
+
+          manifests=()
+          if [[ -f Package.swift ]]; then
+            manifests+=("Package.swift")
+          fi
+          while IFS= read -r manifest; do
+            manifests+=("${manifest}")
+          done < <(find Packages -maxdepth 2 -name Package.swift 2>/dev/null | sort || true)
+
+          if [[ "${#manifests[@]}" -eq 0 ]]; then
+            echo "No SwiftPM packages present yet; skipping swift test."
+            exit 0
+          fi
+
+          for manifest in "${manifests[@]}"; do
+            pkg_dir="$(dirname "${manifest}")"
+            echo "=== Running swift test in ${pkg_dir} ==="
+            (cd "${pkg_dir}" && swift test)
+          done
+
+  rust-cards:
+    name: Rust Name Cards Static Library
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check whether Rust/charlotte-cards exists
+        id: rust_check
+        run: |
+          if [[ -f Rust/charlotte-cards/Cargo.toml ]]; then
+            echo "present=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "present=false" >> "${GITHUB_OUTPUT}"
+            echo "Rust/charlotte-cards/Cargo.toml not present yet; skipping Rust job."
+          fi
+
+      - name: Cache Cargo registry and build artifacts
+        if: steps.rust_check.outputs.present == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            Rust/charlotte-cards/target/
+          key: ${{ runner.os }}-arm64-cargo-${{ hashFiles('Rust/charlotte-cards/Cargo.toml', 'Rust/charlotte-cards/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-arm64-cargo-
+
+      - name: Build, test, and verify libcharlotte_cards.a
+        if: steps.rust_check.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+
+          cd Rust/charlotte-cards
+          cargo test --release
+          cargo build --release
+
+          LIB=""
+          for candidate in \
+            "target/release/libcharlotte_cards.a" \
+            "target/aarch64-apple-darwin/release/libcharlotte_cards.a"; do
+            if [[ -f "${candidate}" ]]; then
+              LIB="${candidate}"
+              break
+            fi
+          done
+          if [[ -z "${LIB}" ]]; then
+            echo "::error::libcharlotte_cards.a not found under target/release or target/aarch64-apple-darwin/release"
+            exit 1
+          fi
+          ARCHS="$(lipo -archs "${LIB}")"
+          echo "${LIB} archs: ${ARCHS}"
+          if [[ "${ARCHS}" != "arm64" ]]; then
+            echo "::error::Expected arm64-only libcharlotte_cards.a, got '${ARCHS}'"
+            exit 1
+          fi
+
+          if [[ -f include/charlotte_cards.h ]]; then
+            clang -Wall -Wextra -Werror -x c -fsyntax-only include/charlotte_cards.h
+            echo "C header syntax check passed: include/charlotte_cards.h"
+          fi
