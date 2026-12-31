@@ -1,0 +1,4 @@
+module CHarfBuzzBridge {
+    header "charlotte_hb_bridge.h"
+    export *
+}
