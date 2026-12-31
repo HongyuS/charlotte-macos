@@ -126,13 +126,37 @@ jobs:
 
   swift-packages:
     name: Swift Packages (Swift Testing)
-    # Uses the newest GA Apple Silicon GitHub Actions runner; migrate to macos-27 once GA.
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 30
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Select latest Xcode 27 toolchain
+        run: |
+          set -euo pipefail
+          XCODE_APP="$(
+            python3 - <<'PY'
+          import pathlib, re
+
+          apps = []
+          for p in pathlib.Path("/Applications").glob("Xcode_27*.app"):
+              m = re.match(r"^Xcode_(\d+)\.(\d+)(?:\.(\d+))?\.app$", p.name)
+              if m:
+                  ver = tuple(int(x or 0) for x in m.groups())
+                  apps.append((ver, str(p)))
+          if apps:
+              apps.sort()
+              print(apps[-1][1])
+          PY
+          )"
+          if [[ -n "${XCODE_APP}" && -d "${XCODE_APP}/Contents/Developer" ]]; then
+            echo "Selecting ${XCODE_APP}"
+            sudo xcode-select -s "${XCODE_APP}/Contents/Developer"
+          fi
+          xcodebuild -version
+          swift --version
 
       - name: Fetch pinned native dependencies when configured
         env:
@@ -145,6 +169,16 @@ jobs:
             Scripts/fetch-native-deps.sh
           else
             echo "Skipping native dependency fetch: NATIVE_DEPS_TAG is not pinned yet in Config/NativeDeps.env."
+          fi
+
+      - name: Build Rust charlotte-cards static library for CharlotteEngine when present
+        run: |
+          set -euo pipefail
+          export PATH="${HOME}/.cargo/bin:${PATH}"
+          if [[ -f Packages/CharlotteEngine/Package.swift && -f Rust/charlotte-cards/Cargo.toml ]]; then
+            cargo build --release --manifest-path Rust/charlotte-cards/Cargo.toml
+          else
+            echo "CharlotteEngine or Rust/charlotte-cards not both present; skipping Rust prebuild."
           fi
 
       - name: Run SwiftPM package tests
