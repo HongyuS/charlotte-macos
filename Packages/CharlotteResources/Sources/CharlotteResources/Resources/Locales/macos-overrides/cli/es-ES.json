@@ -1,0 +1,14 @@
+{
+  "HELP_VAPOURSYNTH": "Filtrar el vídeo con el pipeline nativo de restauración Metal (recodifica con x265).",
+  "HELP_EFFECT_CARDS": "Dibuja la tarjeta de nombre animada en las cinemáticas que tienen una, en el idioma de --default-sub. Solo se recodifican los pocos segundos en torno a la tarjeta y el resto del vídeo se mantiene como el original. Si otra opción ya recodifica todo el vídeo, la tarjeta se dibuja en esa misma codificación con el filtro de restauración Metal.",
+  "HELP_UPSCALE": "Escala el vídeo a 1440p o 2160p con el modelo ArtCNN R8F64 y lo recodifica con los ajustes de x265. Funciona con Apple Silicon Metal / MPSGraph.",
+  "VS_FILTER_APPLYING": "Aplicando filtro de restauración Metal: {script}",
+  "VS_CLIP_FAILED": "No se pudo crear el pipeline de restauración de vídeo para {stem}: {error}",
+  "VS_PROCESSING_FAILED": "Error en el procesamiento de restauración de vídeo: {error}",
+  "VS_WORKER_EXITED": "El proceso de vídeo terminó con el código {code}",
+  "FFMPEG_MISSING": "No se encontró FFmpeg. Asegúrate de que el binario ffmpeg integrado esté presente o disponible en PATH y vuelve a intentarlo.",
+  "FONTS_FALLBACK": "Los subtítulos usarán la fuente predeterminada del sistema y no se dibujarán las tarjetas de nombre. Para usar las fuentes oficiales, copia la carpeta font de {path} en ~/Library/Application Support/Charlotte/font.",
+  "CAPTURE_PKTMON_MISSING": "No se encontró la biblioteca de captura de paquetes (libpcap).",
+  "CAPTURE_SESSION_KEY_OUT_OF_WINDOW": "No se pudo recuperar la clave de sesión. Tu reloj puede ir más de {seconds} segundos desfasado respecto al del servidor. Comprueba que macOS ajuste la hora automáticamente en Ajustes del Sistema.",
+  "CAPTURE_LOSSY_HINT": "Se perdieron algunos paquetes. Si faltan claves, vuelve a iniciar sesión. Si sigue ocurriendo, comprueba si una VPN o interfaz proxy TUN utiliza un MTU bajo."
+}

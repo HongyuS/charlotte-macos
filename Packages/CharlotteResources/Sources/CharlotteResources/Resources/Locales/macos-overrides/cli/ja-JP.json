@@ -1,0 +1,14 @@
+{
+  "HELP_VAPOURSYNTH": "ネイティブ Metal 復元パイプラインで動画にフィルターをかけます（x265 で再エンコード）。",
+  "HELP_EFFECT_CARDS": "ネームカードのあるカットシーンに、--default-sub の言語でアニメーション付きネームカードを描画します。再エンコードされるのはカード前後の数秒だけで、それ以外は元の映像のままです。ほかのオプションで動画全体を再エンコードする場合、カードはそのエンコード時に Metal 復元フィルターとともに描画されます。",
+  "HELP_UPSCALE": "ArtCNN R8F64 モデルで動画を 1440p または 2160p にアップスケールし、x265 の設定で再エンコードします。Apple Silicon Metal / MPSGraph で動作します。",
+  "VS_FILTER_APPLYING": "Metal 復元フィルターを適用中: {script}",
+  "VS_CLIP_FAILED": "{stem} の動画復元パイプラインを構築できませんでした: {error}",
+  "VS_PROCESSING_FAILED": "動画復元処理に失敗しました: {error}",
+  "VS_WORKER_EXITED": "動画処理ワーカーがコード {code} で終了しました",
+  "FFMPEG_MISSING": "FFmpeg が見つかりません。同梱の ffmpeg バイナリが存在するか PATH に配置されていることを確認してから再試行してください。",
+  "FONTS_FALLBACK": "字幕にはシステムの既定のフォントが使われ、ネームカードは描画されません。公式フォントを使うには、{path} にある font フォルダーを ~/Library/Application Support/Charlotte/font にコピーしてください。",
+  "CAPTURE_PKTMON_MISSING": "パケットキャプチャライブラリ（libpcap）が見つかりません。",
+  "CAPTURE_SESSION_KEY_OUT_OF_WINDOW": "セッションキーを復元できませんでした。Mac の時計がサーバーと {seconds} 秒以上ずれている可能性があります。システム設定で macOS の時刻を自動設定にしてください。",
+  "CAPTURE_LOSSY_HINT": "一部のパケットが失われました。キーが足りない場合は、もう一度ログインしてください。繰り返し起こる場合は、VPN や TUN プロキシのインターフェースで低い MTU が設定されていないか確認してください。"
+}

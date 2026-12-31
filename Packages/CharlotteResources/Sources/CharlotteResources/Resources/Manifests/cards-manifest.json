@@ -1,0 +1,935 @@
+{
+  "schemaVersion": 1,
+  "upstreamRepo": "The-Steambird/charlotte",
+  "upstreamCommit": "e428aaf85033af66a41f78582d2ed02016cd31d9",
+  "archiveURL": "https://github.com/The-Steambird/charlotte/archive/e428aaf85033af66a41f78582d2ed02016cd31d9.tar.gz",
+  "rawBaseURL": "https://raw.githubusercontent.com/The-Steambird/charlotte/e428aaf85033af66a41f78582d2ed02016cd31d9/cards/data",
+  "supportedStems": [
+    "Cs_Natlan_AQ50030601_HDD",
+    "Cs_NodKrai_AQ60101101_DPFS",
+    "Cs_NodKrai_AQ60161701_BSKT",
+    "Cs_Sumeru_AQ30161501_DT",
+    "Cs_Sumeru_AQ_30280701_MS",
+    "Cs_ZD_AQ70091101_ED",
+    "Cs_ZD_AQ70171401_UR",
+    "Cs_ZD_AQ703703_BCM"
+  ],
+  "totalBytes": 64678787,
+  "files": [
+    {
+      "path": "Cs_Natlan_AQ50030601_HDD.json",
+      "size": 85011,
+      "sha256": "3fa3e566434f081e2ebea27c3ed079a6015967ef57779c87a607c140f296da13"
+    },
+    {
+      "path": "Cs_NodKrai_AQ60101101_DPFS.json",
+      "size": 2886873,
+      "sha256": "4677b2d31c44c43c766a126874ce6da592961f08449e4303425dd4f5daf35078"
+    },
+    {
+      "path": "Cs_NodKrai_AQ60161701_BSKT.json",
+      "size": 5035998,
+      "sha256": "13ba60cdea931c2613b7430734f1f9f7d669d2892b1eb9e03d09b9df26817354"
+    },
+    {
+      "path": "Cs_Sumeru_AQ30161501_DT.json",
+      "size": 100258,
+      "sha256": "23421eb35da3ddb038127075beb1d8d0e155314da3d51da499ed115d2dc0ec59"
+    },
+    {
+      "path": "Cs_Sumeru_AQ_30280701_MS.json",
+      "size": 105905,
+      "sha256": "02acf0254491b9c4c3ea749af22c81331e17a65d88d81da754b1bf67f15302f2"
+    },
+    {
+      "path": "Cs_ZD_AQ70091101_ED.json",
+      "size": 75859,
+      "sha256": "b1883d6b4161fccfb36aa9f46665b04c9b04ec114dee52f1d68ba863b6a9a3f0"
+    },
+    {
+      "path": "Cs_ZD_AQ70171401_UR.json",
+      "size": 5352331,
+      "sha256": "b02f597b790acb568ff3b73fc1a8b72a28a140072dbd2b96c23000879b728d8a"
+    },
+    {
+      "path": "Cs_ZD_AQ703703_BCM.json",
+      "size": 16689561,
+      "sha256": "b8b89224e85515980a932e391adf98e8ea317f23cd9739c6018641faabe195d8"
+    },
+    {
+      "path": "sounds/Play_ui_Activity_UI_Metatron_01.flac",
+      "size": 497939,
+      "sha256": "eef4d901aca8b08b9a7251c7c76ee9246e398f3d1047bef20a3ec329e311d763"
+    },
+    {
+      "path": "textures/Beyd_Object_Effect_Noise_11_Mask.npz",
+      "size": 34463,
+      "sha256": "b49b8634d5f2bfeb66f8e1b2dab557c0b9cf4d46ef1c731a9dbdb716bca8a168"
+    },
+    {
+      "path": "textures/Eff_Avatar_Alhatham_03.npz",
+      "size": 1099338,
+      "sha256": "56abf0fc1d60a04975691eaa9345e46f46cc51bc5eb6f44765b981e5bb743b13"
+    },
+    {
+      "path": "textures/Eff_Avatar_Anastasya_02.npz",
+      "size": 484620,
+      "sha256": "836b731072b99c18f0555753402ac77d0e0aaa1199ce3d98cbadce92950da862"
+    },
+    {
+      "path": "textures/Eff_Avatar_Anastasya_Symbol_06.npz",
+      "size": 355828,
+      "sha256": "c9433ff1dc9b211535d92e01ea4e28c107406c9e1d95ccc928d8c2897e0a6229"
+    },
+    {
+      "path": "textures/Eff_Avatar_Furina_13_03.npz",
+      "size": 535470,
+      "sha256": "0401241286349237bbf2906f7cdd79d58dbc9bf3bb7cc839633f12bfe5fbe061"
+    },
+    {
+      "path": "textures/Eff_Avatar_Kinich_27.npz",
+      "size": 39835,
+      "sha256": "d1562006350b34c42d83f8dc95f7e46979a2a511ed2ebf28ea4fd3172a0683f9"
+    },
+    {
+      "path": "textures/Eff_Avatar_Kinich_28.npz",
+      "size": 2722,
+      "sha256": "3aaee4013e1e842950fe558eba4c84df75326aed1fb5eba031dc35e50a4b915d"
+    },
+    {
+      "path": "textures/Eff_FireNoise_01.npz",
+      "size": 2226872,
+      "sha256": "dd82c51576bfd6c63af91e6a9de349f3117fcc9e11d9a82781c8d9050a7c0d77"
+    },
+    {
+      "path": "textures/Eff_Fire_04.npz",
+      "size": 1253276,
+      "sha256": "612fdfd2dc405fb4d6532fd82a00efd96721bc888b994209781b9025f2dcdfac"
+    },
+    {
+      "path": "textures/Eff_Glow_07.npz",
+      "size": 26061,
+      "sha256": "569a5bf315a6a335bd668411f04e6624f57af8524525206c3a82a423dd7651ad"
+    },
+    {
+      "path": "textures/Eff_Glow_08.npz",
+      "size": 61499,
+      "sha256": "b15f0e408718af117035252914824cd84b4b3febd2465766254fcf43b47fc86c"
+    },
+    {
+      "path": "textures/Eff_Glow_13_2.npz",
+      "size": 6888,
+      "sha256": "f2b208469bfecc1584ca287f7ebf05def9037f0bb74bd8f84221c8a06ddadde2"
+    },
+    {
+      "path": "textures/Eff_Glow_14.npz",
+      "size": 74097,
+      "sha256": "cd58e98e8395d5b96aa96a8d051310724f4d0b455891d920e8026ad720e28638"
+    },
+    {
+      "path": "textures/Eff_Glow_16.npz",
+      "size": 13753,
+      "sha256": "90283cd7283435cdbb8d92ac5049a1064e3608e7a4ab8baf3654e45e104d9157"
+    },
+    {
+      "path": "textures/Eff_Glow_43_Mirror.npz",
+      "size": 4599,
+      "sha256": "10149d713ce61bf18de89024589b96637b68d3f6abacc5aea06687f771e0aeff"
+    },
+    {
+      "path": "textures/Eff_GroundFissure_13.npz",
+      "size": 49542,
+      "sha256": "029cc54927561f1e7a409284d7b2eb37a555791e1617e87e38cd7c804c688c21"
+    },
+    {
+      "path": "textures/Eff_GroundFissure_21_Clamp.npz",
+      "size": 215250,
+      "sha256": "2ea2e8ee35973848c8409543fb5dfe64285c7464b271fd07fae1d24e92234bdb"
+    },
+    {
+      "path": "textures/Eff_LerpColor_MultiChannel_01.npz",
+      "size": 27153,
+      "sha256": "05a951d862c9512c8e3c8bb7d8a42d6a0fa84d65c5a4e74bc083730c6cbe6199"
+    },
+    {
+      "path": "textures/Eff_Light_01.npz",
+      "size": 57148,
+      "sha256": "7c8fbd7636a7f99f9d10c10f3d1ede5c22e928cfa9c3456236c6dd89315bea1c"
+    },
+    {
+      "path": "textures/Eff_Line_02_Clamp.npz",
+      "size": 9765,
+      "sha256": "d1e7e93142484f2e417dec5b23c7a59d5ab51ef9c96eeb68d1c39819f835cf1c"
+    },
+    {
+      "path": "textures/Eff_Line_24.npz",
+      "size": 20917,
+      "sha256": "c3b857c1e3037cb748142330af37bcc0f5b0d3a8e09406f23ab852523ad2561f"
+    },
+    {
+      "path": "textures/Eff_Liquid_Diving_00_Normal.npz",
+      "size": 66042,
+      "sha256": "34e1596a917f0ddcbc67b7a091b1c6b8136a35f2eb8f8f1a3ffa2cab81312a5b"
+    },
+    {
+      "path": "textures/Eff_Liquid_Water_00_Nomip_Normal.npz",
+      "size": 164616,
+      "sha256": "bf77bbabb51a65c320c07d7da3bee156ddd4785f19b28f98aa2fcc46232b3eca"
+    },
+    {
+      "path": "textures/Eff_Mask_06.npz",
+      "size": 48365,
+      "sha256": "bff02ca6821e25552e5f926848de9dd95472a8c01e764faccee0de01e0aa4552"
+    },
+    {
+      "path": "textures/Eff_Mask_06_Cl.npz",
+      "size": 971,
+      "sha256": "cb5c7ea80eb25d35b119c5e0a4f67bd4fdebc7cc41b8245442a1d183fd33563b"
+    },
+    {
+      "path": "textures/Eff_Mask_06_Clamp.npz",
+      "size": 644,
+      "sha256": "ac4a590b804922038de323f87f3814372a2a230c17b4525c3f8eed8b2c7a4bf0"
+    },
+    {
+      "path": "textures/Eff_Mask_06_Clamp_NoMip.npz",
+      "size": 971,
+      "sha256": "cb5c7ea80eb25d35b119c5e0a4f67bd4fdebc7cc41b8245442a1d183fd33563b"
+    },
+    {
+      "path": "textures/Eff_Mask_19.npz",
+      "size": 1727,
+      "sha256": "35765adaa4399d4b604cdfd532c7df0052bdd8b361c46b082cfe890a3ed85446"
+    },
+    {
+      "path": "textures/Eff_Mask_22.npz",
+      "size": 42524,
+      "sha256": "ba0ac529b239c5c3e30abcdc86a7b0baaf4063a55b40ec65e7dcfdc7dac91f2a"
+    },
+    {
+      "path": "textures/Eff_Mask_23.npz",
+      "size": 15610,
+      "sha256": "23237130e735d0535f9429d6c84e69ff2ad01c7125431c2d069b9de3a5060cb0"
+    },
+    {
+      "path": "textures/Eff_Mask_23_Clamp_NoMip.npz",
+      "size": 730,
+      "sha256": "2c7fa93863999d530db3ec6a2512b5c78fd5a40a1a308301c156e0884c4489ae"
+    },
+    {
+      "path": "textures/Eff_Mask_29.npz",
+      "size": 27776,
+      "sha256": "72319b34102f53f0547efeb022c5ef84e0279d6f9e53957ba4ee93542728db01"
+    },
+    {
+      "path": "textures/Eff_Mask_60.npz",
+      "size": 60583,
+      "sha256": "e69bfd09b0cc73916db158955cc9aa55fc84f883cb4797d8ddcef7928a149208"
+    },
+    {
+      "path": "textures/Eff_Mask_60_Gama.npz",
+      "size": 42722,
+      "sha256": "0119ebfed31f30cd000cfc3aa85c8a3c51d6aac5fcb32d8536a9b181a310d7a2"
+    },
+    {
+      "path": "textures/Eff_Noise_06.npz",
+      "size": 534025,
+      "sha256": "02a693d10304fd988a1817b88125e144ef51f7ff6b255d7c68638d4574098d20"
+    },
+    {
+      "path": "textures/Eff_Noise_07.npz",
+      "size": 37425,
+      "sha256": "cdd019f0ac0e60b313fa415e576b6839a108049de7091e35911554b9c757da41"
+    },
+    {
+      "path": "textures/Eff_Noise_11.npz",
+      "size": 41929,
+      "sha256": "7737d4c1901349aec8d8968cca89c7e3644e6fecd8a54cf5fcada1e30a3d10b2"
+    },
+    {
+      "path": "textures/Eff_Noise_13.npz",
+      "size": 32277,
+      "sha256": "ce284e0fe4583e0287135dd2c7005ee53f6bc640de27c2ea3f19812e6e9544e6"
+    },
+    {
+      "path": "textures/Eff_Noise_13_RGB.npz",
+      "size": 263508,
+      "sha256": "3ce13f4c6c797065894f753c25679a35199b9cd48cdc452ed947c5ddbbdd1e7c"
+    },
+    {
+      "path": "textures/Eff_Noise_20.npz",
+      "size": 342726,
+      "sha256": "504b52a0d31245a0680810c6f9eff6aec193642df3bcfe765f9f876844cbeb6e"
+    },
+    {
+      "path": "textures/Eff_Noise_26.npz",
+      "size": 134548,
+      "sha256": "ca1d28a078406444ea3f258b8313c1dc5625937cbe0d20cc0a249c19502374e5"
+    },
+    {
+      "path": "textures/Eff_Noise_28_02.npz",
+      "size": 120135,
+      "sha256": "e2d297b83d1153b08c666647342d7359bfb5dd29fec4ddb9e517a8e98d21e4f9"
+    },
+    {
+      "path": "textures/Eff_Noise_39.npz",
+      "size": 167541,
+      "sha256": "27fb6242c10536b99caf4afefcc9563863ee86efc9da636bc7545554b92eb723"
+    },
+    {
+      "path": "textures/Eff_Noise_40.npz",
+      "size": 156507,
+      "sha256": "044a740a39b8d80b92699be21a7d62649a88e69dcfb67e3d9a600087ba93d798"
+    },
+    {
+      "path": "textures/Eff_PostEffect_Cloud_01.npz",
+      "size": 214229,
+      "sha256": "279d6db903f988b31deb8202cdd583c75317e74ccdeee3e0bfe28157d8225fe9"
+    },
+    {
+      "path": "textures/Eff_PostEffect_Noise_01.npz",
+      "size": 766953,
+      "sha256": "ab1e3a0de50b9f5a11f04bcc147bf0df70e0d64ec8c022f72275733876087ddc"
+    },
+    {
+      "path": "textures/Eff_Rainbow_00_V.npz",
+      "size": 1131,
+      "sha256": "74be4cd20e3f66e50ce9ba65e4ad883ec5f669ec489d56cd0a9bfdcefc791308"
+    },
+    {
+      "path": "textures/Eff_Ring_13.npz",
+      "size": 70926,
+      "sha256": "0e19485d288d14c9328904ba6cdc465f18d4c47e9e135c7baf646275a8c7e8b9"
+    },
+    {
+      "path": "textures/Eff_Ring_13_Normal.npz",
+      "size": 97291,
+      "sha256": "3b2a001c9a9ab3995ba9d5edf4982af019a7e52c28528756d69d744f37775919"
+    },
+    {
+      "path": "textures/Eff_Ring_37.npz",
+      "size": 11031,
+      "sha256": "cbc10ca6e8d82e20d59f0090ed9fa4bebb50f067b712c9b1c4c7e9b1575d7192"
+    },
+    {
+      "path": "textures/Eff_Sc_Akasha_NPCDetails_04.npz",
+      "size": 20055,
+      "sha256": "1dcd5a0f7528eacd2939a7d2270670845b70c0e4cf911eb53015abc7332213b7"
+    },
+    {
+      "path": "textures/Eff_Sc_ChessBoard_Sand_01.npz",
+      "size": 584958,
+      "sha256": "6c719e13612be81100024f8b706f5b7e1453b536d695f2d9c2a87c1ca8fd2a37"
+    },
+    {
+      "path": "textures/Eff_Sc_EdgeNoise_03_TokoSeal_Clamp.npz",
+      "size": 22288,
+      "sha256": "01855eede28ee2d629d4af222c5c12f6b34fe83cdc182779128ad1e0b8ca75fe"
+    },
+    {
+      "path": "textures/Eff_Sc_NoiseMulti_03.npz",
+      "size": 39567,
+      "sha256": "252bd98134329470f749f162d2b856f44cce6ed0c4d45bdbd6b4008eee682af2"
+    },
+    {
+      "path": "textures/Eff_Sc_NoiseMulti_04.npz",
+      "size": 42614,
+      "sha256": "02a86435861f0760e9a3aa75c6fc3be13eda1cfb0577a84dcc859ec3454b7315"
+    },
+    {
+      "path": "textures/Eff_Sc_Phlogistontube_02.npz",
+      "size": 72527,
+      "sha256": "801a9aa07e70d156ed1200e1fc34877b549d2c29ac96dc93218dd54315c01840"
+    },
+    {
+      "path": "textures/Eff_Sc_StarSky02.npz",
+      "size": 2092345,
+      "sha256": "3902aaef9af44551bbf27947f452e754f4d1e4e2c516219ce19d06e9ee32f815"
+    },
+    {
+      "path": "textures/Eff_Sc_TempleDoorMask_01.npz",
+      "size": 87976,
+      "sha256": "9c32fcdf5f318f982a4c9936c971fdb67c3242ebd3dedb3c4befc5a5b0e00918"
+    },
+    {
+      "path": "textures/Eff_Sc_TrailMulti_05_2.npz",
+      "size": 37585,
+      "sha256": "5419281312a2a20de81940e9c0a48f9f66c92eee6b45afae91e820911714ca9b"
+    },
+    {
+      "path": "textures/Eff_SceneObj_Stages_JSNatsaurusIns_04_Diffuse.npz",
+      "size": 770616,
+      "sha256": "02d318f39c4413dc2ae4abe0b32e082db0fb2785bff148713f008b3dacc57623"
+    },
+    {
+      "path": "textures/Eff_Smoke_09.npz",
+      "size": 22190,
+      "sha256": "bffcf7dd802812b5a00158640f92e9e45d57a2654f9522098e8cee52a063bab1"
+    },
+    {
+      "path": "textures/Eff_Stages_Dgo_Xm_CSDS_TreeEnergy_01_Mask.npz",
+      "size": 39500,
+      "sha256": "c7b181abffd6b3e1492beab93a997661100be1c439c8e5395d07430474c90dfb"
+    },
+    {
+      "path": "textures/Eff_Stages_Homescene_Ukiyo_Bridge_01_Diffuse.npz",
+      "size": 164063,
+      "sha256": "59d4b60835b440a196bc1a0abcfa5c083fbfa66ddf830a74d6749d1a587110f1"
+    },
+    {
+      "path": "textures/Eff_Stages_POI_Level_Xm_Wisdom03_01_Diffuse.npz",
+      "size": 139295,
+      "sha256": "e6d10cdeda641a1f7224a5fb6a679d0d60ea6129a329322940cc42b64e89b63d"
+    },
+    {
+      "path": "textures/Eff_Trail_05_H_Mirror.npz",
+      "size": 8379,
+      "sha256": "6d36d54621973e33d8059c8e009f6032b00c1b2098b38b830e71a7a54af43ad5"
+    },
+    {
+      "path": "textures/Eff_Turbulence_00.npz",
+      "size": 141908,
+      "sha256": "8f6b7155d90e89adae5437608f94aba06eb95f6540e25d1725de0e64c1d509e5"
+    },
+    {
+      "path": "textures/Eff_Turbulence_03.npz",
+      "size": 179824,
+      "sha256": "a911291808461db242244686720562dd1e6e5c8282c9098aae2dd0d866ebde6f"
+    },
+    {
+      "path": "textures/Eff_Turbulence_09.npz",
+      "size": 31173,
+      "sha256": "843410400c5de168d3e81c24a7c987bd28af1117983bf1ad4f1caece1cbdcc3c"
+    },
+    {
+      "path": "textures/Eff_Turbulence_13.npz",
+      "size": 149184,
+      "sha256": "ca37a4dabb27d3c91f1155dd8de7095f14eaa069916852c3226f5a9521c151c9"
+    },
+    {
+      "path": "textures/Eff_Turbulence_15.npz",
+      "size": 108716,
+      "sha256": "ab82c8fa515d9e193e041d4fc90201b23dac8cf1ad7e8ab025352107cc48273e"
+    },
+    {
+      "path": "textures/Eff_Turbulence_21.npz",
+      "size": 228202,
+      "sha256": "a95292cd8587408e515f86a4f30e800adb45b50651c8dc570ed4e607f76163c9"
+    },
+    {
+      "path": "textures/Eff_UI_ActivityPhotoGraph_UVmove_Mask.npz",
+      "size": 5491,
+      "sha256": "3e14cb2332d30f4c07fd6e68e4e2caf473682aa61e171627671c306d852473da"
+    },
+    {
+      "path": "textures/Eff_UI_Activity_LanternRiteV3_Dissolve_01.npz",
+      "size": 437218,
+      "sha256": "cccc507c4210053e8d585b2fa0886f7770acd94520dd965f15689c7d2c0d87f2"
+    },
+    {
+      "path": "textures/Eff_UI_Activity_Lantern_Cloud_04.npz",
+      "size": 264959,
+      "sha256": "78e0a36f3f45c9bc8399f27c9f1ccdc654db5685905ab4e92bd24c6bba18e671"
+    },
+    {
+      "path": "textures/Eff_UI_FiveSinners_Rerir_Mask_01.npz",
+      "size": 16314,
+      "sha256": "0f4f437af48d194ad1ae3be2618cb7c05cffabb6419ccc868a415319daff0c5a"
+    },
+    {
+      "path": "textures/Eff_UI_Flare_07.npz",
+      "size": 220953,
+      "sha256": "b418298e71a66e62d57daaf95f1677dec73107efcf267e0f7e0e391da0126dd8"
+    },
+    {
+      "path": "textures/Eff_UI_FleurFairMusicGame_Natlan_01_NoStream.npz",
+      "size": 8461,
+      "sha256": "548fd603ede112a5fcd4da2241379334c99786673c22e80f138762c0ee52aebe"
+    },
+    {
+      "path": "textures/Eff_UI_FleurFairV2_KV_RainbowLight02.npz",
+      "size": 34793,
+      "sha256": "9399c4dd0cdf8738f532c8deb1f5f1ec8d61b26c807eff57cce385449589ed21"
+    },
+    {
+      "path": "textures/Eff_UI_Glow_02_512.npz",
+      "size": 221592,
+      "sha256": "53babf4de2d2ff8fb489c275a1e43d82396d76cabe57fccb81a7c4712f52b88c"
+    },
+    {
+      "path": "textures/Eff_UI_Glow_Horizontal_01.npz",
+      "size": 32873,
+      "sha256": "e506fe856707dc3f2dce2253b8285749556adc033f463c73dcde9b4455f5c7aa"
+    },
+    {
+      "path": "textures/Eff_UI_Mask_11_Mirror.npz",
+      "size": 111458,
+      "sha256": "8eaf68c6f8cb5dbafce4eaa22c1d66ec54f8933938c06eb26bd0b06c07898929"
+    },
+    {
+      "path": "textures/Eff_UI_Mask_12.npz",
+      "size": 9972,
+      "sha256": "baaa760f331d9faae2db8baeb8a5b6d290dc1d87a48b29cbf5f81e2207a510ce"
+    },
+    {
+      "path": "textures/Eff_UI_Mask_13.npz",
+      "size": 5871,
+      "sha256": "f5e95ee774b25158233c5dea57b90db0ee6acbc325f1f1473287b404ae8ddee6"
+    },
+    {
+      "path": "textures/Eff_UI_Noise_04.npz",
+      "size": 1678891,
+      "sha256": "768a173dc8d2c7e552f152d6a21e84674adad715773ad73a36604b2d95708e58"
+    },
+    {
+      "path": "textures/Eff_UI_Noise_05.npz",
+      "size": 435814,
+      "sha256": "35bfad0f312b4884f655a251be0fcee41764b1119029c8c177b1af7b7d88f0db"
+    },
+    {
+      "path": "textures/Eff_UI_RainbowPrince_HandBook_Dissolve_01.npz",
+      "size": 385754,
+      "sha256": "9bcd5e33ca0259b78f1052aaff6c91ef0beb7cede62014f7fb61baef2d47bb81"
+    },
+    {
+      "path": "textures/Eff_UI_Ray_03.npz",
+      "size": 278071,
+      "sha256": "662a908d89a37506b23e98586e5d0d19387c4c37ec59672937e34a76aef5974d"
+    },
+    {
+      "path": "textures/Eff_UI_ReputationNatlanPage_Mask_01.npz",
+      "size": 176102,
+      "sha256": "97e0efaf649272fec1d340c925d9f66a864eaa704c6b26079a9efd6abceabed1"
+    },
+    {
+      "path": "textures/Eff_UI_SCRQBattleMapPage_GrpTips_Mask_01.npz",
+      "size": 123535,
+      "sha256": "24e99c719e21ec7d703417a7896d30d04d99ff46bbc13f1a86757384f39b1325"
+    },
+    {
+      "path": "textures/Eff_UI_Shade_Rhinedottir_Mask_01.npz",
+      "size": 291880,
+      "sha256": "0ba546d4900ba535d3baa81dd10cbc2f57793023a3d94b5179d28b5fcac0e8d3"
+    },
+    {
+      "path": "textures/Eff_UI_Shade_Rhinedottir_Spine01.npz",
+      "size": 1181686,
+      "sha256": "7af66f2769572f80b3369fb8ae456213ff0decf18ffaafeca21fdfc516acb066"
+    },
+    {
+      "path": "textures/Eff_UI_Shade_Rhinedottir_Spine01_2.npz",
+      "size": 968952,
+      "sha256": "8309f9cf819bff2fd15b56a7193060fb7e2e2a86f2e48cc225011df46344c3e0"
+    },
+    {
+      "path": "textures/Eff_UI_Shade_Ronova_Mask_01.npz",
+      "size": 144785,
+      "sha256": "f3c01cc26a8f2b57cc91885923333c6fa647b4bb0d4a79fea43553b3cd743654"
+    },
+    {
+      "path": "textures/Eff_UI_ShadowCranny_ScreenEffect_UV01.npz",
+      "size": 2471182,
+      "sha256": "ebc39c55e82c3e3e77ee03c676097df86d1867983595703b2bbeea5f5af6c1bf"
+    },
+    {
+      "path": "textures/Eff_UI_Spot2.npz",
+      "size": 8304,
+      "sha256": "0df58e6d23a464c7dfcffa7fe9591e99592a41785265f9bf6946f068120d2820"
+    },
+    {
+      "path": "textures/Eff_UI_Spot_02.npz",
+      "size": 15906,
+      "sha256": "8371e2a8309924d076799d9f5cb4f58f319af5354b1a670d670c30ea1ab0e5ce"
+    },
+    {
+      "path": "textures/Eff_UI_Star_07_NoStream.npz",
+      "size": 52560,
+      "sha256": "06dad295afd872a0a253cc2982d1dc124bff6e9341f1e1089758a0e0d6347b03"
+    },
+    {
+      "path": "textures/Eff_UI_UI_Shade_Rhinedottir_Symbol_01.npz",
+      "size": 508597,
+      "sha256": "e065f3256b0b36549545f1be0d0142883bc85c83a20478bc5caaa5078dd30f60"
+    },
+    {
+      "path": "textures/Eff_UI_UI_Shade_Rhinedottir_Symbol_02.npz",
+      "size": 447263,
+      "sha256": "07d3198af543870b3376fcd0138c336e58600ca852378d5b23e86000e3de522a"
+    },
+    {
+      "path": "textures/Eff_UI_Universe_11.npz",
+      "size": 1360656,
+      "sha256": "a148c7a5835019c17bfb532c329c48e60b1000d874045926b131f7a80828c4ec"
+    },
+    {
+      "path": "textures/Eff_UI_WinterCampBossPage_UV_03.npz",
+      "size": 571576,
+      "sha256": "88c08b2e70f5af00d41d017fb48dcb1ccab4e7081c08c8b6aea8e048275a1575"
+    },
+    {
+      "path": "textures/Eff_Universe_00.npz",
+      "size": 622828,
+      "sha256": "f6d0a20226191aefda76e6d4110c215e08d9d87fb025e678c594a402298c5e52"
+    },
+    {
+      "path": "textures/Eff_Universe_03.npz",
+      "size": 681918,
+      "sha256": "59df52ea3db86e5e7dedf63d2f418d2e4a565570705f3e06b7969a3998b6a272"
+    },
+    {
+      "path": "textures/Eff_Universe_06.npz",
+      "size": 466387,
+      "sha256": "43ac74c652cf97f4d7c8ee71125ad88c6774b94376b5fed77f1f53c399841565"
+    },
+    {
+      "path": "textures/Eff_WindField_Horizontal_Mask.npz",
+      "size": 3412,
+      "sha256": "557a6b035726f4ae2d70d175a7922600668dcef472e552c0e572e975c51a8daf"
+    },
+    {
+      "path": "textures/Ghost_Img_White_Corners.npz",
+      "size": 103646,
+      "sha256": "d48790b2813214811795b64895bafeab450a8b94a2fa9bac92865861ad5245c6"
+    },
+    {
+      "path": "textures/UI_DebutFeature_Test.npz",
+      "size": 164640,
+      "sha256": "74a0d9d67cdb8f26b7e7993c27b3957135f967da7f341d0a8527072efbb177c6"
+    },
+    {
+      "path": "textures/UI_DebutFeature_Test2.npz",
+      "size": 30297,
+      "sha256": "8c64a2f30e95e86c2918ff2576342eaf53fc3e5b2354dc231078ddb1dcbde802"
+    },
+    {
+      "path": "textures/UI_DebutFeature_Test3.npz",
+      "size": 16133,
+      "sha256": "52619dff8ad4364a86f5e7805af52424eeed263837bb6813f5982dc6c13e9487"
+    },
+    {
+      "path": "textures/UI_DebutFeature_Test4.npz",
+      "size": 30483,
+      "sha256": "749d42cfa1d69abe234235456117191736d8ebe19c75a58e0f1a07e8528482ac"
+    },
+    {
+      "path": "textures/UI_FiveSinners_Rerir_Img0.npz",
+      "size": 455220,
+      "sha256": "138a3b7d1be9224d77cfca4437fdbb5909d372b3da4a9763c972c5594715a913"
+    },
+    {
+      "path": "textures/UI_FiveSinners_Rerir_Img2.npz",
+      "size": 60438,
+      "sha256": "0a9d3ef0ee87a1e198c3e4d3d53d5f39c1feeb989908fe4412ab5e36dffbdb7f"
+    },
+    {
+      "path": "textures/UI_FiveSinners_Rerir_Img4.npz",
+      "size": 26939,
+      "sha256": "6f897cb398602b22351da602b52da85a733cd5230f2de9d68dba5587165937da"
+    },
+    {
+      "path": "textures/UI_FiveSinners_Rerir_Img6.npz",
+      "size": 55686,
+      "sha256": "b6e45be4894e6564d2035e926f87d276193b2baf97fb684b19617bc8fb9eee31"
+    },
+    {
+      "path": "textures/UI_FiveSinners_Rerir_Img7.npz",
+      "size": 88943,
+      "sha256": "17471de4972a48b55bcedaf65e1e3ada9cf774195036f9415237c39ccd25af66"
+    },
+    {
+      "path": "textures/UI_Frame_12_Blur.npz",
+      "size": 2316,
+      "sha256": "fccb0f052e52f8f1c6cd0dbc45b88e3cf955131c327fdc424f3f71b54dd07280"
+    },
+    {
+      "path": "textures/UI_Img_AnimalView_BgMask.npz",
+      "size": 11137,
+      "sha256": "965c7def66a182b646d76bf7c757595077b82fda10b47040996aba4a1831ca27"
+    },
+    {
+      "path": "textures/UI_Img_DotoRegion_BlackHole_Mask_SRGB.npz",
+      "size": 38382,
+      "sha256": "63bc71c9c17f478de74ea475d08a5e40cc6a83e7c705d3072dff11d34b8976bb"
+    },
+    {
+      "path": "textures/UI_Img_LightBeam_Blue.npz",
+      "size": 138549,
+      "sha256": "190d54d67a1161e9392930b24f21cc9152f80c6d375e8940954be8589daee7d5"
+    },
+    {
+      "path": "textures/UI_Img_Light_64.npz",
+      "size": 7236,
+      "sha256": "6c9cb32fc4546efba8a290c64bb6f35f34446c085c82bfbc25c587cdc367d8cb"
+    },
+    {
+      "path": "textures/UI_Img_ShadeMetatron_Line.npz",
+      "size": 7929,
+      "sha256": "f2970df0db731272e39db38218db4c35945418865444370e227b80af20a555e4"
+    },
+    {
+      "path": "textures/UI_Img_ShadeMetatron_Sign.npz",
+      "size": 46281,
+      "sha256": "ba4e132be2ed27d5b662c7c8a687ff3990904aab10937d8ead9d62ac942621d0"
+    },
+    {
+      "path": "textures/UI_Img_ShadeMetatron_Star.npz",
+      "size": 9545,
+      "sha256": "d9ce514a72418d4e5fb6a71f0c8ad559f2c93e4ccc2771964faa01aaaee077b5"
+    },
+    {
+      "path": "textures/UI_Img_Shade_Rhinedottir_Bg_Line01.npz",
+      "size": 46179,
+      "sha256": "9e8460cc4de5c6d96b213fd427bc63a9d642188af6aa63ec3d51dc80e240f054"
+    },
+    {
+      "path": "textures/UI_Img_Shade_Rhinedottir_Bg_Line02.npz",
+      "size": 16345,
+      "sha256": "3b98bab331ff21a996ac8a69b1f3e9a583f7a8971f44bfcd1a1eda1a1b02b6e9"
+    },
+    {
+      "path": "textures/UI_Img_Shade_Rhinedottir_Bg_Line03.npz",
+      "size": 4182,
+      "sha256": "807606595d348efe6311374a42b5ef6fb42833724555b91c9fc6ed9a3faaec4b"
+    },
+    {
+      "path": "textures/UI_MoonBossFight_Boshi_Mask02_SRGB.npz",
+      "size": 54988,
+      "sha256": "489460722083abe253f2820ab50533b013d1c167de808ccec9e152c0153907b0"
+    },
+    {
+      "path": "textures/UI_MoonBossFight_Boshi_Symbol_01.npz",
+      "size": 31253,
+      "sha256": "314fa623560a12f8940eee3e9710bf4b62580b0f7549bfa559ecf426b45973c2"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_DE.npz",
+      "size": 21980,
+      "sha256": "d7460db5ff455ac0d04fff983ae9e6803b3a4c6e04b05a7860e6d7bc5789cfab"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_DE_Blur.npz",
+      "size": 71294,
+      "sha256": "ab9398a28c0cae6d2e14da856bb427510b5cd95e56980d0435f2898edc911cdd"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_DE_Blur2.npz",
+      "size": 83919,
+      "sha256": "7b226fb58171ad65d334e3be91fceb7da9ab3792e0db25580123dc2ba40cb601"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_EN.npz",
+      "size": 20284,
+      "sha256": "7f378758d2ebb87511140df2efcfa7b41d558d5bf0e382b6a7e196d5905d5dae"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_EN_Blur.npz",
+      "size": 66948,
+      "sha256": "6ff1f1277d3b85826fae4745d1ba868a3489e456779c749dc8afcd6aad04e0dc"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_EN_Blur2.npz",
+      "size": 80845,
+      "sha256": "137c4d5c03d495d273523e9ab0fbf73bad3faed4ee5c6437ad663b6e68f0a312"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_ES.npz",
+      "size": 20254,
+      "sha256": "f7f5227d0097cf6d45ad14ed6be5f4ef17726eeabfb8360ef8fd229498bed815"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_ES_Blur.npz",
+      "size": 66294,
+      "sha256": "665763f634bec44b65f8a39e341dcee03af9de60066599b5050f7c70dd246204"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_ES_Blur2.npz",
+      "size": 80660,
+      "sha256": "a16f83244ee69ff1185b79fa68c7a261665138901f8245ff3e4a59cf51e7db6b"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_FR.npz",
+      "size": 20297,
+      "sha256": "e3928d33e3d42cae8d7b9e92de18b3d630145a6cbfe5fc1443311a915cd9d79e"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_FR_Blur.npz",
+      "size": 64563,
+      "sha256": "c9c86c3efdc3543dffc4eef0cdf98389700da7b7de6bf8a16567d72090f0b8b4"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_FR_Blur2.npz",
+      "size": 83013,
+      "sha256": "6dd472ab5703ae2a504e8bd297ad6cae59f59be37fb3137624ac51da0b87487e"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_ID.npz",
+      "size": 20284,
+      "sha256": "7f378758d2ebb87511140df2efcfa7b41d558d5bf0e382b6a7e196d5905d5dae"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_ID_Blur.npz",
+      "size": 66948,
+      "sha256": "6ff1f1277d3b85826fae4745d1ba868a3489e456779c749dc8afcd6aad04e0dc"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_ID_Blur2.npz",
+      "size": 80845,
+      "sha256": "137c4d5c03d495d273523e9ab0fbf73bad3faed4ee5c6437ad663b6e68f0a312"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_IT.npz",
+      "size": 20939,
+      "sha256": "49d968f472cda78a851e0d8c3c63389add7d64ac8c3bd113fbf7088d29b77a8b"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_IT_Blur.npz",
+      "size": 67665,
+      "sha256": "e5b935e8cc3fb5f949209a009e43ec06c76bdffc3306f5c977552c0097850f83"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_IT_Blur2.npz",
+      "size": 79801,
+      "sha256": "3fee39820c661e694db95eaef679fda339bc37ca3c3e492d88f4c48c237b0e1e"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_JP.npz",
+      "size": 31390,
+      "sha256": "8a35c54285395831088762a28a677f200289e27ff314937f8b8e897edbb5bc76"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_JP_Blur.npz",
+      "size": 79054,
+      "sha256": "7f1d1dbd02e565f7f75bdcda84112e4eee154982410ae5774ca4337ab93a56d2"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_JP_Blur2.npz",
+      "size": 110688,
+      "sha256": "4ac1fe0433a10faecb7d7dd7a0db612cdf4144e0354d3312e92bac1c793fa5fd"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_KR.npz",
+      "size": 7800,
+      "sha256": "17d7e71483a64452992b3e1c982fde8c566502a2b3901cb2ed230f6a0d016dc1"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_KR_Blur.npz",
+      "size": 27679,
+      "sha256": "7ad5315e76018e4ad389a7c1244176d9485726190c4fa596ae85a1262744fc39"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_KR_Blur2.npz",
+      "size": 50509,
+      "sha256": "7fef932940e5314bbf43bdbdf1e5959b3c4e9933e8389dc0aa5e4186143c2281"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_PT.npz",
+      "size": 20453,
+      "sha256": "4f57ca1d2fd2900d11dade2d805c5510392698d7e0c784b9d721a6187230c4da"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_PT_Blur.npz",
+      "size": 65169,
+      "sha256": "c8695ba1bbfd070ec88f3474e0eb2241404739ec28c5275467ae6d484cc870d0"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_PT_Blur2.npz",
+      "size": 77613,
+      "sha256": "25dcd92b9d13c1d3c1d7a174f302fef5f5cfecd8fb52572b187bbedb270815d5"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_RU.npz",
+      "size": 71377,
+      "sha256": "dc05d9fbda06a958b4e2bbded2371dadab42b3d3719a7ab8e47762730e833aeb"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_RU_Blur.npz",
+      "size": 118328,
+      "sha256": "4c9a60f1adc74e90a47b290dc690574c7c0920d1a200b16c595af556bae88eda"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_RU_Blur2.npz",
+      "size": 198718,
+      "sha256": "67f4e2b9a803e4f2351b9fc0579a37d5efcfcf99335f8936711d47d4c99fbca8"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_SC.npz",
+      "size": 62207,
+      "sha256": "efc223526f4a0f07cc3f44bfd719fedd01f47be5028fe2fa141cb2f0e5b2db1b"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_SC_Blur.npz",
+      "size": 117057,
+      "sha256": "ac62cba12faca015dab7ff6f2f897c9b19ec1a7d73547c1212f2e2d259207532"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_SC_Blur2.npz",
+      "size": 181996,
+      "sha256": "aaaaf0231c0150ebbc49460f88b2b84f989e856e4689b8644dca639ea7951ca7"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_TC.npz",
+      "size": 56182,
+      "sha256": "98eae2980d04e220f16dd0178fdbbdc2944e744d8d90f6573b5131122a84d783"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_TC_Blur.npz",
+      "size": 116152,
+      "sha256": "820821e7f6e29b5155fe738339a6baed01c5c83d921004bdc04c051a887ffb00"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_TC_Blur2.npz",
+      "size": 174289,
+      "sha256": "a31fac54dc47884b2963504007421f99ff5497403ad1b1b5f3deff212c08312f"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_TH.npz",
+      "size": 11295,
+      "sha256": "55db620b373fec1978201de2739eef24abe0548f56d77dd6c2e9cc9a4904e3f9"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_TH_Blur.npz",
+      "size": 64522,
+      "sha256": "2fdab26489d6bc6857aa843bb3a8e4bbf65c9349c227081314522e542400b012"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_TH_Blur2.npz",
+      "size": 76924,
+      "sha256": "9f5a9c550a675d6c2487dd18070854bc79cdb4d7f8e7549d310d6cbed2f679fc"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_TR.npz",
+      "size": 21581,
+      "sha256": "930c94bbca69eb8e973b1e4686e409f8b83f271e4f47893b47f6f0dad6874921"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_TR_Blur.npz",
+      "size": 70054,
+      "sha256": "a86c8bfb49a499e2946c65c8ce38609ef7939981886a0975d62be07e939d4da7"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_TR_Blur2.npz",
+      "size": 83952,
+      "sha256": "5dce808a340009e4412e12a1ef67009465fc7f6adbef6377c009db3324ee960f"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_VI.npz",
+      "size": 22239,
+      "sha256": "5f8158b2bc9e2cb74f8da857b59477898d9d0ee87fa109e6c5b4489423bbbb0f"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_VI_Blur.npz",
+      "size": 73811,
+      "sha256": "343116c2ac94d0d68a9fa14be33e3d1fecb12ee002f7dc512f5bc13163eb0c78"
+    },
+    {
+      "path": "textures/UI_ShadeMetatron_Text_VI_Blur2.npz",
+      "size": 91605,
+      "sha256": "78d8e458470ffb17818bd6d4f3199579b242485330e4862df7d35b5abd262c84"
+    },
+    {
+      "path": "textures/UI_TLReminder_Img_Bg.npz",
+      "size": 9290,
+      "sha256": "7d45052d1ed7d990fac408224e9d4b091cb3ba12ae508e4f8aefb16512bfff50"
+    }
+  ]
+}

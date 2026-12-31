@@ -1,0 +1,13 @@
+{
+  "SETTINGS_TIP": "設定 (⌘,)",
+  "EMPTY_QUEUE_HINT": "將資料夾或 .usm 檔案拖放到這裡，或按 ⌘O 開啟資料夾",
+  "ENGINE_MISSING_MESSAGE": "找不到 charlotte-cli。請在設定中選擇它，或重新安裝 Charlotte.app。",
+  "FONTS_MISSING_MESSAGE": "字幕將使用系統預設字型，並且不會繪製名字卡。若要解決，請將原神安裝目錄中的 font 資料夾複製到 ~/Library/Application Support/Charlotte/font。",
+  "ENGINE_TIP": "charlotte-cli 的路徑",
+  "APPLY_VAPOUR_SYNTH": "套用 Metal 修復濾鏡",
+  "APPLY_VAPOUR_SYNTH_TIP": "啟用 Metal GPU 影片修復濾鏡（去區塊、去色帶與 10-bit 抖動），修正遊戲原始編碼造成的影片瑕疵。於 Apple Silicon GPU 執行並以 x265 重新編碼。",
+  "EFFECT_CARDS_TIP": "依預設字幕語言繪製動態名字卡。僅重新編碼名字卡前後的幾秒，而不是整部影片。如果其他選項需要重新編碼整部影片，名字卡會在該次編碼中與 Metal 修復濾鏡一同繪製。支援以下過場動畫：\nCs_Sumeru_AQ_30280701_MS\nCs_Sumeru_AQ30161501_DT\nCs_Natlan_AQ50030601_HDD\nCs_NodKrai_AQ60101101_DPFS\nCs_NodKrai_AQ60161701_BSKT\nCs_ZD_AQ70091101_ED\nCs_ZD_AQ70171401_UR\nCs_ZD_AQ703703_BCM",
+  "RESOLUTION_TIP": "遊戲的過場動畫為 1080p。此選項使用 ArtCNN 對影片進行超解析度放大，並以 x265 設定重新編碼。選擇 2160p 時，編碼時間和檔案大小均約為 1080p 重新編碼的 4 倍。\n於 Apple Silicon Metal / MPSGraph 執行。",
+  "ABOUT_BLURB": "Charlotte for macOS 是一款原生 macOS 應用程式，用於解密、修復與超解析度放大原神過場動畫。",
+  "POWERED_BY": "由 {ffmpeg}、Apple Metal 與 MPSGraph 驅動。特別感謝原專案所依據的 {gi_cutscenes}、{usm_diviner} 與 {irminsul}，以及提供字幕的 {dimbreath}。"
+}

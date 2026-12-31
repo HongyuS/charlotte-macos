@@ -1,0 +1,13 @@
+{
+  "SETTINGS_TIP": "Configuración (⌘,)",
+  "EMPTY_QUEUE_HINT": "Suelta aquí una carpeta o archivos .usm, o abre una carpeta con ⌘O",
+  "ENGINE_MISSING_MESSAGE": "Falta charlotte-cli. Selecciónalo en Configuración o reinstala Charlotte.app.",
+  "FONTS_MISSING_MESSAGE": "Los subtítulos usarán la fuente predeterminada del sistema y no se dibujarán las tarjetas de nombre. Para solucionarlo, copia la carpeta font de una instalación de Genshin Impact en ~/Library/Application Support/Charlotte/font.",
+  "ENGINE_TIP": "Ruta de charlotte-cli",
+  "APPLY_VAPOUR_SYNTH": "Aplicar filtro de restauración Metal",
+  "APPLY_VAPOUR_SYNTH_TIP": "Activa el filtrado de restauración por GPU Metal (deblocking, debanding y tramado de 10 bits) para corregir defectos del vídeo causados por la codificación original del juego. Se ejecuta en la GPU de Apple Silicon y recodifica con x265.",
+  "EFFECT_CARDS_TIP": "Dibuja la tarjeta de nombre animada en el idioma de los subtítulos predeterminados. No se recodifica todo el vídeo, solo los pocos segundos en torno a la tarjeta. Si otra opción recodifica todo el vídeo, la tarjeta se dibuja en esa misma codificación con el filtro de restauración Metal. Disponible en las siguientes cinemáticas:\nCs_Sumeru_AQ_30280701_MS\nCs_Sumeru_AQ30161501_DT\nCs_Natlan_AQ50030601_HDD\nCs_NodKrai_AQ60101101_DPFS\nCs_NodKrai_AQ60161701_BSKT\nCs_ZD_AQ70091101_ED\nCs_ZD_AQ70171401_UR\nCs_ZD_AQ703703_BCM",
+  "RESOLUTION_TIP": "Las cinemáticas del juego son de 1080p. Esta opción escala el vídeo con ArtCNN y lo recodifica con los ajustes de x265. A 2160p, la codificación tarda unas 4 veces más y el archivo ocupa unas 4 veces más que al recodificar a 1080p.\nFunciona con Apple Silicon Metal / MPSGraph.",
+  "ABOUT_BLURB": "Charlotte para macOS es una aplicación nativa de macOS para descifrar, restaurar y escalar cinemáticas de Genshin Impact.",
+  "POWERED_BY": "Funciona con {ffmpeg}, Apple Metal y MPSGraph. Agradecimiento especial a {gi_cutscenes}, {usm_diviner} e {irminsul}, en cuyo trabajo se basa el proyecto original, y a {dimbreath} por los subtítulos."
+}

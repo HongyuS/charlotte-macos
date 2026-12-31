@@ -1,0 +1,13 @@
+{
+  "SETTINGS_TIP": "Settings (⌘,)",
+  "EMPTY_QUEUE_HINT": "Drop a folder or .usm files here, or open a folder with ⌘O",
+  "ENGINE_MISSING_MESSAGE": "charlotte-cli is missing. Choose it in Settings, or reinstall Charlotte.app.",
+  "FONTS_MISSING_MESSAGE": "Subtitles will use the default system font, and name card drawing will be disabled. To fix this, copy the font folder from a Genshin Impact installation into ~/Library/Application Support/Charlotte/font.",
+  "ENGINE_TIP": "Path to charlotte-cli",
+  "APPLY_VAPOUR_SYNTH": "Apply Metal restoration filter",
+  "APPLY_VAPOUR_SYNTH_TIP": "Enable Metal GPU restoration filtering (deblocking, debanding, and 10-bit dithering) to fix video artifacts due to the game's original encoding. Runs on Apple Silicon GPU and re-encodes with x265.",
+  "EFFECT_CARDS_TIP": "Draws the animated name card following the default subtitle language. The entirety of the video is not re-encoded except the few seconds around the card. When another option re-encodes the whole video, the card is drawn in that encode with the Metal restoration filter. Available on the following cutscenes:\nCs_Sumeru_AQ_30280701_MS\nCs_Sumeru_AQ30161501_DT\nCs_Natlan_AQ50030601_HDD\nCs_NodKrai_AQ60101101_DPFS\nCs_NodKrai_AQ60161701_BSKT\nCs_ZD_AQ70091101_ED\nCs_ZD_AQ70171401_UR\nCs_ZD_AQ703703_BCM",
+  "RESOLUTION_TIP": "The game's cutscenes are 1080p. This upscales the video with ArtCNN and re-encodes it with the x265 settings. At 2160p, encoding takes about 4× as long and the file is about 4× as big as a 1080p re-encode.\nRuns on Apple Silicon Metal / MPSGraph.",
+  "ABOUT_BLURB": "Charlotte for macOS is a native macOS app for decrypting, restoring, and upscaling Genshin Impact cutscenes.",
+  "POWERED_BY": "Powered by {ffmpeg}, Apple Metal, and MPSGraph. Special thanks to {gi_cutscenes}, {usm_diviner}, and {irminsul} where the upstream work is based on and {dimbreath} for subtitles."
+}

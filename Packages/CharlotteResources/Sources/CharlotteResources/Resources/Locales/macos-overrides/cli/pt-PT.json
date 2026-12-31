@@ -1,0 +1,14 @@
+{
+  "HELP_VAPOURSYNTH": "Filtrar o vídeo com o pipeline nativo de restauro Metal (recodifica com x265).",
+  "HELP_EFFECT_CARDS": "Desenha o cartão de nome animado nas cinemáticas que têm um, no idioma de --default-sub. Só são recodificados os poucos segundos em torno do cartão e o resto do vídeo mantém-se como o original. Se outra opção já recodificar o vídeo inteiro, o cartão é desenhado nessa mesma codificação com o filtro de restauro Metal.",
+  "HELP_UPSCALE": "Aumenta a resolução do vídeo para 1440p ou 2160p com o modelo ArtCNN R8F64 e recodifica-o com as definições do x265. Executa em Apple Silicon Metal / MPSGraph.",
+  "VS_FILTER_APPLYING": "A aplicar o filtro de restauro Metal: {script}",
+  "VS_CLIP_FAILED": "Não foi possível criar o pipeline de restauro de vídeo para {stem}: {error}",
+  "VS_PROCESSING_FAILED": "Falha no processamento de restauro de vídeo: {error}",
+  "VS_WORKER_EXITED": "O processo de processamento de vídeo terminou com o código {code}",
+  "FFMPEG_MISSING": "FFmpeg não encontrado. Certifique-se de que o binário ffmpeg incluído está presente ou disponível no PATH e tente novamente.",
+  "FONTS_FALLBACK": "As legendas vão usar o tipo de letra predefinido do sistema e os cartões de nome não serão desenhados. Para usar os tipos de letra oficiais, copie a pasta font que está em {path} para ~/Library/Application Support/Charlotte/font.",
+  "CAPTURE_PKTMON_MISSING": "A biblioteca de captura de pacotes (libpcap) não foi encontrada.",
+  "CAPTURE_SESSION_KEY_OUT_OF_WINDOW": "Não foi possível recuperar a chave de sessão. O seu relógio pode estar mais de {seconds} segundos desfasado do servidor. Confirme que o macOS acerta a hora automaticamente nas Definições do Sistema.",
+  "CAPTURE_LOSSY_HINT": "Perderam-se alguns pacotes. Se faltarem chaves, inicie sessão novamente. Se continuar a acontecer, verifique se uma VPN ou interface proxy TUN está a usar um MTU baixo."
+}

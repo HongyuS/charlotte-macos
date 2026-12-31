@@ -1,0 +1,14 @@
+{
+  "HELP_VAPOURSYNTH": "使用原生 Metal 影片修復管線過濾影片（以 x265 重新編碼）。",
+  "HELP_EFFECT_CARDS": "在有名字卡的過場動畫中繪製動態名字卡，語言依 --default-sub 而定。僅重新編碼名字卡前後的幾秒，影片其餘部分維持原樣。如果其他選項已經需要重新編碼整部影片，名字卡會在該次編碼中與 Metal 修復濾鏡一同繪製。",
+  "HELP_UPSCALE": "使用 ArtCNN R8F64 模型將影片超解析度放大至 1440p 或 2160p，並以 x265 設定重新編碼。於 Apple Silicon Metal / MPSGraph 執行。",
+  "VS_FILTER_APPLYING": "正在套用 Metal 修復濾鏡：{script}",
+  "VS_CLIP_FAILED": "為 {stem} 建立影片修復管線失敗：{error}",
+  "VS_PROCESSING_FAILED": "影片修復處理失敗：{error}",
+  "VS_WORKER_EXITED": "影片處理工作程序已結束，代碼 {code}",
+  "FFMPEG_MISSING": "找不到 FFmpeg。請確認內建的 ffmpeg 執行檔存在或已加入 PATH 後再試一次。",
+  "FONTS_FALLBACK": "字幕將使用系統預設字型，並且不會繪製名字卡。若要使用官方字型，請將 {path} 中的 font 資料夾複製到 ~/Library/Application Support/Charlotte/font。",
+  "CAPTURE_PKTMON_MISSING": "找不到封包擷取程式庫（libpcap）。",
+  "CAPTURE_SESSION_KEY_OUT_OF_WINDOW": "還原工作階段金鑰失敗。你的時鐘可能與伺服器相差超過 {seconds} 秒。請在系統設定中確認 macOS 已開啟自動設定時間。",
+  "CAPTURE_LOSSY_HINT": "部分封包已遺失。如果缺少金鑰，請重新登入。如果反覆發生，請檢查 VPN 或 TUN 代理介面是否使用了過低的 MTU。"
+}

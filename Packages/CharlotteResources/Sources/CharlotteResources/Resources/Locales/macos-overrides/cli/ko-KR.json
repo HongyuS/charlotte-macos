@@ -1,0 +1,14 @@
+{
+  "HELP_VAPOURSYNTH": "네이티브 Metal 복원 파이프라인으로 비디오를 필터링합니다(x265로 다시 인코딩).",
+  "HELP_EFFECT_CARDS": "네임 카드가 있는 컷신에 --default-sub 언어로 애니메이션 네임 카드를 그립니다. 카드 앞뒤 몇 초만 다시 인코딩하고 나머지 비디오는 원본 그대로 유지합니다. 다른 옵션 때문에 비디오 전체를 다시 인코딩하는 경우에는 그 인코딩에서 Metal 복원 필터와 함께 카드를 그립니다.",
+  "HELP_UPSCALE": "ArtCNN R8F64 모델로 비디오를 1440p 또는 2160p로 업스케일하고 x265 설정으로 다시 인코딩합니다. Apple Silicon Metal / MPSGraph에서 실행됩니다.",
+  "VS_FILTER_APPLYING": "Metal 복원 필터 적용 중: {script}",
+  "VS_CLIP_FAILED": "{stem}의 비디오 복원 파이프라인을 구성하지 못했습니다: {error}",
+  "VS_PROCESSING_FAILED": "비디오 복원 처리 실패: {error}",
+  "VS_WORKER_EXITED": "비디오 처리 작업자가 코드 {code}(으)로 종료됨",
+  "FFMPEG_MISSING": "FFmpeg를 찾을 수 없습니다. 내장된 ffmpeg 바이너리가 있거나 PATH에 설치되어 있는지 확인한 뒤 다시 시도하세요.",
+  "FONTS_FALLBACK": "자막에 시스템 기본 글꼴이 사용되고 네임 카드는 그려지지 않습니다. 공식 글꼴을 사용하려면 {path}에 있는 font 폴더를 ~/Library/Application Support/Charlotte/font에 복사하세요.",
+  "CAPTURE_PKTMON_MISSING": "패킷 캡처 라이브러리(libpcap)를 찾을 수 없습니다.",
+  "CAPTURE_SESSION_KEY_OUT_OF_WINDOW": "세션 키를 복구하지 못했습니다. Mac 시계가 서버와 {seconds}초 넘게 차이 날 수 있습니다. 시스템 설정에서 macOS가 시간을 자동으로 설정하도록 하세요.",
+  "CAPTURE_LOSSY_HINT": "일부 패킷이 손실되었습니다. 키가 빠졌다면 다시 로그인하세요. 계속 발생하면 VPN 또는 TUN 프록시 인터페이스의 MTU가 낮게 설정되어 있지 않은지 확인하세요."
+}

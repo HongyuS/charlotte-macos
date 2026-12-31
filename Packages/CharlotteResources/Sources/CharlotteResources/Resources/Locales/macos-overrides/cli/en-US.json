@@ -1,0 +1,14 @@
+{
+  "HELP_VAPOURSYNTH": "Filter the video with the native Metal restoration pipeline (re-encodes with x265).",
+  "HELP_EFFECT_CARDS": "Draws the animated name card into the cutscenes that have one, following --default-sub language. Only the few seconds around the card are re-encoded, and the rest of the video stays the original. When another option already re-encodes the whole video, the card is drawn in that encode with the Metal restoration filter.",
+  "HELP_UPSCALE": "Upscales the video to 1440p or 2160p using ArtCNN R8F64 model and re-encodes with x265 settings. Runs on Apple Silicon Metal / MPSGraph.",
+  "VS_FILTER_APPLYING": "Applying Metal restoration filter: {script}",
+  "VS_CLIP_FAILED": "Failed to build the video restoration pipeline for {stem}: {error}",
+  "VS_PROCESSING_FAILED": "Video restoration processing failed: {error}",
+  "VS_WORKER_EXITED": "Video processing worker exited with code {code}",
+  "FFMPEG_MISSING": "FFmpeg not found. Ensure the bundled ffmpeg binary is present or install ffmpeg in PATH and try again.",
+  "FONTS_FALLBACK": "Subtitles will use the default system font and name card drawing will be disabled. To use the official fonts, copy the font folder from {path} into ~/Library/Application Support/Charlotte/font.",
+  "CAPTURE_PKTMON_MISSING": "Packet capture library (libpcap) not found.",
+  "CAPTURE_SESSION_KEY_OUT_OF_WINDOW": "Failed to recover the session key. Your clock may be more than {seconds} seconds off the server's. Make sure macOS sets the time automatically in System Settings.",
+  "CAPTURE_LOSSY_HINT": "Some packets were lost. If keys are missing, log in again. If it keeps happening, check whether a VPN or TUN proxy interface is using a low MTU."
+}

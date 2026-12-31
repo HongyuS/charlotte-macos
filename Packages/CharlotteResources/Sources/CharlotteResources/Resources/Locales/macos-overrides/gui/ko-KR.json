@@ -1,0 +1,13 @@
+{
+  "SETTINGS_TIP": "설정 (⌘,)",
+  "EMPTY_QUEUE_HINT": "폴더나 .usm 파일을 여기에 놓거나 ⌘O로 폴더를 여세요",
+  "ENGINE_MISSING_MESSAGE": "charlotte-cli가 없습니다. 설정에서 선택하거나 Charlotte.app을 다시 설치하세요.",
+  "FONTS_MISSING_MESSAGE": "자막에 시스템 기본 글꼴이 사용되고 네임 카드는 그려지지 않습니다. 해결하려면 원신 설치 폴더에 있는 font 폴더를 ~/Library/Application Support/Charlotte/font로 복사하세요.",
+  "ENGINE_TIP": "charlotte-cli의 경로",
+  "APPLY_VAPOUR_SYNTH": "Metal 복원 필터 적용",
+  "APPLY_VAPOUR_SYNTH_TIP": "Metal GPU 복원 필터(디블로킹, 디밴딩, 10비트 디더링)를 사용해 게임 원본 인코딩으로 생긴 영상 결함을 보정합니다. Apple Silicon GPU에서 실행되며 x265로 다시 인코딩합니다.",
+  "EFFECT_CARDS_TIP": "기본 자막 언어로 애니메이션 네임 카드를 그립니다. 영상 전체가 아니라 카드 앞뒤 몇 초만 다시 인코딩합니다. 다른 옵션 때문에 영상 전체를 다시 인코딩하는 경우에는 그 인코딩에서 Metal 복원 필터와 함께 카드를 그립니다. 지원되는 컷신:\nCs_Sumeru_AQ_30280701_MS\nCs_Sumeru_AQ30161501_DT\nCs_Natlan_AQ50030601_HDD\nCs_NodKrai_AQ60101101_DPFS\nCs_NodKrai_AQ60161701_BSKT\nCs_ZD_AQ70091101_ED\nCs_ZD_AQ70171401_UR\nCs_ZD_AQ703703_BCM",
+  "RESOLUTION_TIP": "게임의 컷신은 1080p입니다. ArtCNN으로 영상을 업스케일하고 x265 설정으로 다시 인코딩합니다. 2160p에서는 1080p로 다시 인코딩할 때보다 인코딩 시간과 파일 크기가 모두 약 4배가 됩니다.\nApple Silicon Metal / MPSGraph에서 실행됩니다.",
+  "ABOUT_BLURB": "Charlotte for macOS는 원신 컷신을 복호화, 복원 및 업스케일하는 네이티브 macOS 앱입니다.",
+  "POWERED_BY": "{ffmpeg}, Apple Metal 및 MPSGraph 기반. 이 작업의 바탕이 된 {gi_cutscenes}, {usm_diviner}, {irminsul}, 그리고 자막을 제공한 {dimbreath}에 특별히 감사드립니다."
+}

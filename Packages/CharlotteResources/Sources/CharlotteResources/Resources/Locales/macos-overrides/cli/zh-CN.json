@@ -1,0 +1,14 @@
+{
+  "HELP_VAPOURSYNTH": "使用原生 Metal 视频修复管线过滤视频（使用 x265 重新编码）。",
+  "HELP_EFFECT_CARDS": "在带有名字卡的过场动画中绘制动态名字卡，语言跟随 --default-sub。仅重新编码名字卡前后的几秒，视频其余部分保持原样。如果其他选项已经需要重新编码整个视频，名字卡会在该次编码中与 Metal 修复滤镜一同绘制。",
+  "HELP_UPSCALE": "使用 ArtCNN R8F64 模型将视频超分辨率放大至 1440p 或 2160p，并使用 x265 设置重新编码。基于 Apple Silicon Metal / MPSGraph 运行。",
+  "VS_FILTER_APPLYING": "正在应用 Metal 修复滤镜：{script}",
+  "VS_CLIP_FAILED": "为 {stem} 构建视频修复管线失败：{error}",
+  "VS_PROCESSING_FAILED": "视频修复处理失败：{error}",
+  "VS_WORKER_EXITED": "视频处理进程已退出，代码 {code}",
+  "FFMPEG_MISSING": "未找到 FFmpeg。请确认内置的 ffmpeg 可执行文件存在或已加入 PATH 后重试。",
+  "FONTS_FALLBACK": "字幕将使用系统默认字体，并且不会绘制名字卡。如需使用官方字体，请将 {path} 中的 font 文件夹复制到 ~/Library/Application Support/Charlotte/font。",
+  "CAPTURE_PKTMON_MISSING": "未找到数据包捕获库（libpcap）。",
+  "CAPTURE_SESSION_KEY_OUT_OF_WINDOW": "恢复会话密钥失败。你的时钟可能与服务器相差超过 {seconds} 秒。请在系统设置中确保 macOS 自动设置时间。",
+  "CAPTURE_LOSSY_HINT": "部分数据包已丢失。如果缺少密钥，请重新登录。如果反复出现，请检查 VPN 或 TUN 代理网卡是否设置了过低的 MTU。"
+}

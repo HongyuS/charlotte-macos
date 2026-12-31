@@ -1,0 +1,13 @@
+{
+  "SETTINGS_TIP": "設定 (⌘,)",
+  "EMPTY_QUEUE_HINT": "フォルダーまたは .usm ファイルをここにドロップするか、⌘O でフォルダーを開いてください",
+  "ENGINE_MISSING_MESSAGE": "charlotte-cli が見つかりません。設定で選択するか、Charlotte.app を再インストールしてください。",
+  "FONTS_MISSING_MESSAGE": "字幕にはシステムの既定のフォントが使われ、ネームカードは描画されません。解決するには、原神のインストール先にある font フォルダーを ~/Library/Application Support/Charlotte/font にコピーしてください。",
+  "ENGINE_TIP": "charlotte-cli のパス",
+  "APPLY_VAPOUR_SYNTH": "Metal 復元フィルターを適用",
+  "APPLY_VAPOUR_SYNTH_TIP": "Metal GPU 復元フィルター（デブロック、デバンディング、10 ビットディザリング）を有効にし、ゲーム本来のエンコードによる映像の劣化を修正します。Apple Silicon GPU で処理し、x265 で再エンコードします。",
+  "EFFECT_CARDS_TIP": "既定の字幕の言語でアニメーション付きネームカードを描画します。再エンコードされるのはカード前後の数秒だけで、動画全体は再エンコードされません。ほかのオプションで動画全体を再エンコードする場合、カードはそのエンコード時に Metal 復元フィルターとともに描画されます。対応しているカットシーン:\nCs_Sumeru_AQ_30280701_MS\nCs_Sumeru_AQ30161501_DT\nCs_Natlan_AQ50030601_HDD\nCs_NodKrai_AQ60101101_DPFS\nCs_NodKrai_AQ60161701_BSKT\nCs_ZD_AQ70091101_ED\nCs_ZD_AQ70171401_UR\nCs_ZD_AQ703703_BCM",
+  "RESOLUTION_TIP": "ゲームのカットシーンは 1080p です。ArtCNN で動画をアップスケールし、x265 の設定で再エンコードします。2160p では、1080p の再エンコードと比べてエンコード時間もファイルサイズも約 4 倍になります。\nApple Silicon Metal / MPSGraph で動作します。",
+  "ABOUT_BLURB": "Charlotte for macOS は、原神のカットシーンを復号・復元・アップスケールするためのネイティブ macOS アプリです。",
+  "POWERED_BY": "{ffmpeg}、Apple Metal、MPSGraph を使用しています。本プロジェクトの基盤となった {gi_cutscenes}、{usm_diviner}、{irminsul}、そして字幕を提供してくれた {dimbreath} に特別な感謝を。"
+}

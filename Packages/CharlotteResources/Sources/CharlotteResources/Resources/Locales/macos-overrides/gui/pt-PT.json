@@ -1,0 +1,13 @@
+{
+  "SETTINGS_TIP": "Definições (⌘,)",
+  "EMPTY_QUEUE_HINT": "Largue aqui uma pasta ou ficheiros .usm, ou abra uma pasta com ⌘O",
+  "ENGINE_MISSING_MESSAGE": "O charlotte-cli não foi encontrado. Escolha-o nas Definições ou reinstale Charlotte.app.",
+  "FONTS_MISSING_MESSAGE": "As legendas vão usar o tipo de letra predefinido do sistema e os cartões de nome não serão desenhados. Para corrigir isto, copie a pasta font de uma instalação do Genshin Impact para ~/Library/Application Support/Charlotte/font.",
+  "ENGINE_TIP": "Caminho para o charlotte-cli",
+  "APPLY_VAPOUR_SYNTH": "Aplicar filtro de restauro Metal",
+  "APPLY_VAPOUR_SYNTH_TIP": "Ativa a filtragem de restauro por GPU Metal (deblocking, debanding e dithering de 10 bits) para corrigir defeitos de vídeo causados pela codificação original do jogo. Executa na GPU Apple Silicon e recodifica com x265.",
+  "EFFECT_CARDS_TIP": "Desenha o cartão de nome animado no idioma das legendas predefinidas. Não é recodificado o vídeo inteiro, apenas os poucos segundos em torno do cartão. Se outra opção recodificar o vídeo inteiro, o cartão é desenhado nessa mesma codificação com o filtro de restauro Metal. Disponível nas seguintes cinemáticas:\nCs_Sumeru_AQ_30280701_MS\nCs_Sumeru_AQ30161501_DT\nCs_Natlan_AQ50030601_HDD\nCs_NodKrai_AQ60101101_DPFS\nCs_NodKrai_AQ60161701_BSKT\nCs_ZD_AQ70091101_ED\nCs_ZD_AQ70171401_UR\nCs_ZD_AQ703703_BCM",
+  "RESOLUTION_TIP": "As cinemáticas do jogo são em 1080p. Esta opção aumenta a resolução do vídeo com o ArtCNN e recodifica-o com as definições do x265. A 2160p, a codificação demora cerca de 4 vezes mais e o ficheiro fica cerca de 4 vezes maior do que ao recodificar a 1080p.\nExecuta em Apple Silicon Metal / MPSGraph.",
+  "ABOUT_BLURB": "Charlotte para macOS é uma aplicação nativa de macOS para desencriptar, restaurar e escalar cinemáticas do Genshin Impact.",
+  "POWERED_BY": "Com tecnologia {ffmpeg}, Apple Metal e MPSGraph. Um agradecimento especial a {gi_cutscenes}, {usm_diviner} e {irminsul}, em cujo trabalho o projeto original se baseia, e a {dimbreath} pelas legendas."
+}
