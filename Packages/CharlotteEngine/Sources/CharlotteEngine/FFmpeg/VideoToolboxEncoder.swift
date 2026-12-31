@@ -545,7 +545,7 @@ public struct VideoToolboxEncoder: Sendable {
                             throw asyncErr
                         }
                         let pending = pendingFrameCount(for: session)
-                        if pending <= 16 {
+                        if pending <= 32 {
                             break
                         }
                         Darwin.usleep(1000)
@@ -741,13 +741,15 @@ public struct VideoToolboxEncoder: Sendable {
             throw EngineError.videoToolboxFailed("VTCompressionSessionPrepareToEncodeFrames failed (OSStatus \(prepStatus)).")
         }
 
+        let usingHardware = (copySessionProperty(session, key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder) as? NSNumber)?.boolValue ?? false
         let presetLabel = presetApplied ? "ConsistentQuality" : "default"
         onLog?(
             .info,
             String(
-                format: "VideoToolbox HEVC Main10 initialized (%dx%d, preset=%@, ConstantQualityFactor=%.2f)",
+                format: "VideoToolbox HEVC Main10 initialized (%dx%d, hw=%@, preset=%@, ConstantQualityFactor=%.2f)",
                 width,
                 height,
+                usingHardware ? "true" : "false",
                 presetLabel,
                 qualityFactor
             )

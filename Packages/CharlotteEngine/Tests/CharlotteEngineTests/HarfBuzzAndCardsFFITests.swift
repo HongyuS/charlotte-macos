@@ -291,11 +291,17 @@ struct HarfBuzzAndCardsFFITests {
             _ = try burns.frame(at: 0)
         }
 
-        // Concurrent close() while another thread is reading must return promptly without deadlocking.
-        let readTask = Task.detached(priority: .userInitiated) {
-            for i in 1..<120 {
-                if (try? burns.frame(at: i)) == nil {
-                    break
+        // Concurrent close() while another OS thread is reading must return promptly without deadlocking
+        // and without blocking Swift Concurrency's cooperative thread pool.
+        let readTask = Task<Void, Never>(priority: .userInitiated) {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    for i in 1..<120 {
+                        if (try? burns.frame(at: i)) == nil {
+                            break
+                        }
+                    }
+                    continuation.resume()
                 }
             }
         }

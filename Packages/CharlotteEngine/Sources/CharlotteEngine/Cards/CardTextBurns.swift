@@ -20,8 +20,6 @@ public final class CardTextBurns: @unchecked Sendable {
 
     private let blackProcess: ManagedChildProcess
     private let whiteProcess: ManagedChildProcess
-    private let blackStderrTask: Task<String, Never>
-    private let whiteStderrTask: Task<String, Never>
     private let gracePeriod: TimeInterval
 
     /// Writes `<stem>_card.ass` into `scriptsDirectory` and spawns two FFmpeg CoreText `libass`
@@ -89,11 +87,13 @@ public final class CardTextBurns: @unchecked Sendable {
         self.blackProcess = black
         self.whiteProcess = white
 
-        self.blackStderrTask = Task.detached(priority: .userInitiated) {
-            String(decoding: black.drainStderr(), as: UTF8.self)
+        // Drain stderr on dedicated GCD threads rather than Swift Concurrency's cooperative
+        // thread pool so blocking POSIX reads can never starve async tasks on low-core systems.
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = black.drainStderr()
         }
-        self.whiteStderrTask = Task.detached(priority: .userInitiated) {
-            String(decoding: white.drainStderr(), as: UTF8.self)
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = white.drainStderr()
         }
 
         Self.startFeeder(process: black, grayValue: 0, width: width, height: height, frameCount: frameCount)
@@ -171,8 +171,6 @@ public final class CardTextBurns: @unchecked Sendable {
         _ = whiteProcess.terminateAndReap(gracePeriod: gracePeriod)
         blackProcess.closeStdout()
         whiteProcess.closeStdout()
-        blackStderrTask.cancel()
-        whiteStderrTask.cancel()
 
         // Safe to clear buffered frames now that any in-flight reader has been unblocked.
         readerLock.lock()

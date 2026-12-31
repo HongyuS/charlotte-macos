@@ -528,12 +528,14 @@ public final class ManagedChildProcess: @unchecked Sendable {
                 break
             }
             let decoded = Self.decodeWaitStatus(status)
+            // Invoke onReaped BEFORE broadcasting `reaped = true` so callers unblocking from
+            // waitUntilExit() / terminateAndReap() observe updated runner tracking synchronously.
+            onReaped?()
             condition.lock()
             reaped = true
             exitCodeValue = decoded
             condition.broadcast()
             condition.unlock()
-            onReaped?()
         }
     }
 
