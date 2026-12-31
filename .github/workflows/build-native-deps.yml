@@ -452,7 +452,7 @@ jobs:
             --enable-libvpx \
             --enable-libopus \
             --enable-libass \
-            --enable-demuxer=hca,yuv4mpegpipe,ivf,matroska,flac,ass,mov \
+            --enable-demuxer=hca,yuv4mpegpipe,ivf,matroska,flac,ass,mov,rawvideo \
             --enable-parser=vp9,opus,hevc \
             --enable-muxer=matroska,flac,rawvideo,ivf,yuv4mpegpipe,null \
             --enable-decoder=hca,rawvideo,flac,vp9,hevc \
@@ -558,21 +558,28 @@ jobs:
           Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Test
           EOF
 
-          # Two 64x64 yuv420p frames = 2 * (64*64*3/2) = 12288 bytes
-          dd if=/dev/zero bs=12288 count=1 2>/dev/null \
-            | FONTCONFIG_FILE=/nonexistent "${BIN}" -v error -y \
-                -f rawvideo -pix_fmt yuv420p -s 64x64 -r 24 -i pipe:0 \
-                -vf "ass=filename=${SMOKE}/test.ass,format=yuv420p10le" \
-                -c:v libx265 -profile:v main10 -preset ultrafast -crf 28 \
-                -timestamp_scale 1000000 -f matroska "${SMOKE}/hevc10.mkv"
+          # Generate a 2-frame 128x128 YUV4MPEG2 stream matching Charlotte's yuv4mpegpipe pipeline
+          python3 - "${SMOKE}/in.y4m" <<'PY'
+          import pathlib, sys
+          w, h = 128, 128
+          frame = b"FRAME\n" + bytes(w * h * 3 // 2)
+          pathlib.Path(sys.argv[1]).write_bytes(
+              f"YUV4MPEG2 W{w} H{h} F24:1 Ip A1:1 C420\n".encode("ascii") + frame * 2
+          )
+          PY
+
+          FONTCONFIG_FILE=/nonexistent "${BIN}" -v error -y \
+            -f yuv4mpegpipe -i "${SMOKE}/in.y4m" \
+            -vf "ass=filename=${SMOKE}/test.ass,format=yuv420p10le" \
+            -c:v libx265 -profile:v main10 -preset ultrafast -crf 28 \
+            -timestamp_scale 1000000 -f matroska "${SMOKE}/hevc10.mkv"
 
           "${BIN}" -v error -i "${SMOKE}/hevc10.mkv" -f null -
 
           # VP9 encode -> IVF -> VP9 decode smoke test
-          dd if=/dev/zero bs=12288 count=1 2>/dev/null \
-            | "${BIN}" -v error -y \
-                -f rawvideo -pix_fmt yuv420p -s 64x64 -r 24 -i pipe:0 \
-                -c:v libvpx-vp9 -b:v 100k -f ivf "${SMOKE}/vp9.ivf"
+          "${BIN}" -v error -y \
+            -f yuv4mpegpipe -i "${SMOKE}/in.y4m" \
+            -c:v libvpx-vp9 -b:v 100k -f ivf "${SMOKE}/vp9.ivf"
 
           "${BIN}" -v error -i "${SMOKE}/vp9.ivf" -f rawvideo -pix_fmt yuv420p16le - > /dev/null
 
@@ -690,8 +697,9 @@ jobs:
           print("HarfBuzzSubset Swift smoke test OK:", String(cString: hb_version_string()))
           EOF
 
-          XC_SLICE="$(find "${DIST}/HarfBuzzSubset.xcframework" -maxdepth 1 -type d -name 'macos-*' | head -n 1)"
+          XC_SLICE="$(find "${DIST}/HarfBuzzSubset.xcframework" -maxdepth 1 -type d -name 'macos-*' | sed -n '1p')"
           swiftc \
+            -sdk "${SDKROOT}" \
             -target arm64-apple-macos26.0 \
             -I "${XC_SLICE}/Headers" \
             -L "${XC_SLICE}" \
