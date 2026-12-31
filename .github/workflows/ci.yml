@@ -32,6 +32,9 @@ jobs:
           test -f THIRD_PARTY_LICENSES/README.md
           test -f Config/NativeDeps.env
           test -x Scripts/fetch-native-deps.sh
+          if [[ -f App/Resources/Models/ArtCNN_R8F64.onnx ]]; then
+            test -f App/Resources/Models/ArtCNN_LICENSE.txt
+          fi
 
       - name: Validate GitHub Actions workflow YAML files
         run: |
@@ -77,7 +80,7 @@ jobs:
             echo "No shell scripts found under Scripts/."
           fi
 
-      - name: Verify public hygiene and zero bundled game assets or signing secrets
+      - name: Verify public hygiene, pure AppKit UI, and zero bundled game assets or signing secrets
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -86,6 +89,7 @@ jobs:
           tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
           errors = []
 
+          allowed_onnx = {"App/Resources/Models/ArtCNN_R8F64.onnx"}
           forbidden_path_patterns = [
               (r"(^|/)cards/data/", "Proprietary game name-card assets must not be committed"),
               (r"(^|/)capture/secrets/", "Game protocol capture secrets must not be committed"),
@@ -96,14 +100,18 @@ jobs:
               (r"(^|/)ExportOptions\.plist$", "ExportOptions.plist must not be committed"),
               (r"\.(p12|cer|der|mobileprovision|provisionprofile|pem)$", "Signing credential/key must not be committed"),
               (r"^\.agents/skills/", "Apple-exported Xcode skills must not be committed"),
+              (r"(^|/)Charlotte\.xcodeproj/", "Generated Xcode project should not be committed"),
           ]
 
           local_path_re = re.compile(r"/Users/[A-Za-z0-9._-]+/")
+          swiftui_import_re = re.compile(r"^\s*import\s+SwiftUI\b")
 
           for rel in tracked:
               for pat, reason in forbidden_path_patterns:
                   if re.search(pat, rel):
                       errors.append(f"{rel}: {reason}")
+              if rel.endswith(".onnx") and rel not in allowed_onnx:
+                  errors.append(f"{rel}: only MIT-licensed App/Resources/Models/ArtCNN_R8F64.onnx may be committed")
               path = pathlib.Path(rel)
               if not path.is_file():
                   continue
@@ -114,6 +122,8 @@ jobs:
               for lineno, line in enumerate(content.splitlines(), 1):
                   if local_path_re.search(line):
                       errors.append(f"{rel}:{lineno}: contains machine-specific /Users/<name>/ path")
+                  if rel.startswith("App/Sources/") and rel.endswith(".swift") and swiftui_import_re.match(line):
+                      errors.append(f"{rel}:{lineno}: SwiftUI import disallowed in pure AppKit desktop UI")
 
           if errors:
               print("Public hygiene violations detected:", file=sys.stderr)
@@ -171,6 +181,20 @@ jobs:
             echo "Skipping native dependency fetch: NATIVE_DEPS_TAG is not pinned yet in Config/NativeDeps.env."
           fi
 
+      - name: Cache Cargo registry and build artifacts for CharlotteEngine
+        if: hashFiles('Packages/CharlotteEngine/Package.swift', 'Rust/charlotte-cards/Cargo.toml') != ''
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            Rust/charlotte-cards/target/
+          key: ${{ runner.os }}-xcode27-arm64-cargo-${{ hashFiles('Rust/charlotte-cards/Cargo.toml', 'Rust/charlotte-cards/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-xcode27-arm64-cargo-
+
       - name: Build Rust charlotte-cards static library for CharlotteEngine when present
         run: |
           set -euo pipefail
@@ -185,6 +209,7 @@ jobs:
         run: |
           set -euo pipefail
           swift --version
+          swift -e 'import Metal; print("Runner Metal device:", MTLCreateSystemDefaultDevice()?.name ?? "NONE")'
 
           manifests=()
           if [[ -f Package.swift ]]; then
@@ -204,6 +229,102 @@ jobs:
             echo "=== Running swift test in ${pkg_dir} ==="
             (cd "${pkg_dir}" && swift test)
           done
+
+  app-build-and-verify:
+    name: AppKit App Build, Tests & Bundle Verification
+    runs-on: xcode-27
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check whether project.yml exists
+        id: app_check
+        run: |
+          if [[ -f project.yml && -x Scripts/build-app.sh && -x Scripts/verify-bundle.sh ]]; then
+            echo "present=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "present=false" >> "${GITHUB_OUTPUT}"
+            echo "App project scaffold not present; skipping app build job."
+          fi
+
+      - name: Select latest Xcode 27 toolchain
+        if: steps.app_check.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          XCODE_APP="$(
+            python3 - <<'PY'
+          import pathlib, re
+
+          apps = []
+          for p in pathlib.Path("/Applications").glob("Xcode_27*.app"):
+              m = re.match(r"^Xcode_(\d+)\.(\d+)(?:\.(\d+))?\.app$", p.name)
+              if m:
+                  ver = tuple(int(x or 0) for x in m.groups())
+                  apps.append((ver, str(p)))
+          if apps:
+              apps.sort()
+              print(apps[-1][1])
+          PY
+          )"
+          if [[ -n "${XCODE_APP}" && -d "${XCODE_APP}/Contents/Developer" ]]; then
+            echo "Selecting ${XCODE_APP}"
+            sudo xcode-select -s "${XCODE_APP}/Contents/Developer"
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Ensure XcodeGen is installed
+        if: steps.app_check.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Cache Cargo registry and build artifacts
+        if: steps.app_check.outputs.present == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            Rust/charlotte-cards/target/
+          key: ${{ runner.os }}-xcode27-arm64-cargo-${{ hashFiles('Rust/charlotte-cards/Cargo.toml', 'Rust/charlotte-cards/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-xcode27-arm64-cargo-
+
+      - name: Fetch pinned native dependencies
+        if: steps.app_check.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ./Scripts/fetch-native-deps.sh
+
+      - name: Build Charlotte.app (Debug), run CharlotteAppTests, and verify bundle
+        if: steps.app_check.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          export PATH="${HOME}/.cargo/bin:${PATH}"
+
+          ./Scripts/build-app.sh Debug
+
+          xcodebuild \
+            -project Charlotte.xcodeproj \
+            -scheme Charlotte \
+            -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath .build/DerivedData \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            test
+
+          ./Scripts/verify-bundle.sh .build/app/Charlotte.app
 
   rust-cards:
     name: Rust Name Cards Static Library
