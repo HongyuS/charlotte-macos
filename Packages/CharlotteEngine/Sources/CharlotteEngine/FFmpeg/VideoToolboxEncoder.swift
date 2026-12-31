@@ -10,14 +10,32 @@ import os
 import VideoToolbox
 
 /// Native macOS 27 Apple Silicon hardware HEVC Main10 encoder powered by `VTCompressionSession`
-/// (`kVTCompressionPreset_ConsistentQuality` + `kVTCompressionPropertyKey_ConstantQualityFactor`),
-/// pass-through `AVAssetWriter` (`.mov`), and zero-reencode FFmpeg Matroska remuxing.
+/// (sanitized uncapped `kVTCompressionPreset_ConsistentQuality` +
+/// `kVTCompressionPropertyKey_ConstantQualityFactor`), pass-through `AVAssetWriter` (`.mov`),
+/// and zero-reencode FFmpeg Matroska remuxing.
 public struct VideoToolboxEncoder: Sendable {
     /// Default bounded input frame queue depth decoupling frame production from VideoToolbox submission.
     public static let defaultFrameQueueCapacity: Int = 4
 
     /// Default bounded output queue depth for compressed HEVC `CMSampleBuffer`s between VT and `AVAssetWriter`.
     private static let encodedSampleQueueCapacity: Int = 32
+
+    /// Default look-ahead frame window applied when no preset configures
+    /// `kVTCompressionPropertyKey_SuggestedLookAheadFrameCount`.
+    private static let defaultLookAheadFrameCount: Int = 8
+
+    /// Bitrate- and VBV-capping keys stripped from `kVTCompressionPreset_ConsistentQuality` so
+    /// high-resolution archival encodes scale freely with `ConstantQualityFactor` instead of
+    /// saturating a streaming bitrate ceiling.
+    internal static let bitrateCappingPresetKeys: Set<String> = [
+        kVTCompressionPropertyKey_VBVMaxBitRate as String,
+        kVTCompressionPropertyKey_VBVBufferDuration as String,
+        kVTCompressionPropertyKey_VBVInitialDelayPercentage as String,
+        kVTCompressionPropertyKey_AverageBitRate as String,
+        kVTCompressionPropertyKey_DataRateLimits as String,
+        kVTCompressionPropertyKey_VariableBitRate as String,
+        kVTCompressionPropertyKey_ConstantBitRate as String,
+    ]
 
     public let ffmpegRunner: FFmpegRunner
 
@@ -28,19 +46,36 @@ public struct VideoToolboxEncoder: Sendable {
     /// Maps an `x265` CRF value (`0...51`, lower = higher quality) smoothly and monotonically onto
     /// macOS 27 `kVTCompressionPropertyKey_ConstantQualityFactor` (`[0.15, 0.95]`, higher = higher quality).
     ///
-    /// Calibrated so Charlotte's default `CRF 13.0` maps to exact `0.80` (matching `libx265 slow`
-    /// bitrate and delivering >53 dB Y-PSNR on Apple Silicon hardware HEVC Main10).
+    /// Calibrated with VBV bitrate caps stripped from `kVTCompressionPreset_ConsistentQuality` so
+    /// Charlotte's default `CRF 13.0` maps to `0.85` (tracking `libx265 slow` visual fidelity on
+    /// high-bitrate 4K 10-bit video while scaling monotonically from `CRF 0 -> 0.95` to `CRF 51 -> 0.15`).
     public static func constantQualityFactor(forCRF crf: Double) -> Float {
         let clampedCRF = min(max(crf.isFinite ? crf : RunOptions.defaultCRF, RunOptions.minCRF), RunOptions.maxCRF)
         let quality: Double
         if clampedCRF <= RunOptions.defaultCRF {
             let t = clampedCRF / RunOptions.defaultCRF
-            quality = 0.95 - t * (0.95 - 0.80)
+            quality = 0.95 - t * (0.95 - 0.85)
         } else {
             let t = (clampedCRF - RunOptions.defaultCRF) / (RunOptions.maxCRF - RunOptions.defaultCRF)
-            quality = 0.80 - t * (0.80 - 0.15)
+            quality = 0.85 - t * (0.85 - 0.15)
         }
         return Float(min(max(quality, 0.15), 0.95))
+    }
+
+    /// Returns a sanitized copy of a `kVTCompressionPreset_ConsistentQuality` dictionary with all
+    /// bitrate- and VBV-capping keys removed while preserving non-capping quality keys such as
+    /// `kVTCompressionPropertyKey_SuggestedLookAheadFrameCount`.
+    internal static func sanitizedConsistentQualityPreset(_ rawPreset: NSDictionary) -> [String: Any] {
+        var sanitized: [String: Any] = [:]
+        sanitized.reserveCapacity(rawPreset.count)
+        for (rawKey, value) in rawPreset {
+            guard let key = rawKey as? String else { continue }
+            if bitrateCappingPresetKeys.contains(key) {
+                continue
+            }
+            sanitized[key] = value
+        }
+        return sanitized
     }
 
     /// Encodes frames from `processor` using native macOS 27 `VTCompressionSession` Main10 into a
@@ -644,7 +679,7 @@ public struct VideoToolboxEncoder: Sendable {
         }
     }
 
-    private static func createCompressionSession(
+    internal static func createCompressionSession(
         width: Int,
         height: Int,
         fpsNumerator: Int,
@@ -680,18 +715,40 @@ public struct VideoToolboxEncoder: Sendable {
             throw EngineError.videoToolboxFailed("VTCompressionSessionCreate failed (OSStatus \(createStatus)).")
         }
 
-        // 1. Apply macOS 27 ConsistentQuality preset dictionary as base configuration when supported.
+        // 1. Apply sanitized macOS 27 ConsistentQuality preset dictionary (stripping streaming VBV/bitrate
+        //    caps while retaining LookAheadFrames and other quality keys) when supported by the encoder.
         //    Bridge via NSDictionary/[String: Any] because CFString keys bridge to String in Swift.
+        var consistentQualitySupported = false
         var presetApplied = false
+        var lookAheadConfigured = false
         if let supportedPresetsRef = copySessionProperty(session, key: kVTCompressionPropertyKey_SupportedPresetDictionaries),
            let presetsDict = supportedPresetsRef as? NSDictionary,
            let consistentQualityDict = presetsDict[kVTCompressionPreset_ConsistentQuality as String] as? NSDictionary {
-            let applyStatus = VTSessionSetProperties(session, propertyDictionary: consistentQualityDict as CFDictionary)
-            if applyStatus == noErr {
+            consistentQualitySupported = true
+            let sanitizedPreset = sanitizedConsistentQualityPreset(consistentQualityDict)
+            if sanitizedPreset.isEmpty {
                 presetApplied = true
             } else {
-                onLog?(.warning, "VideoToolbox ConsistentQuality preset returned OSStatus \(applyStatus); applying explicit properties.")
+                let applyStatus = VTSessionSetProperties(session, propertyDictionary: sanitizedPreset as CFDictionary)
+                if applyStatus == noErr {
+                    presetApplied = true
+                    if sanitizedPreset[kVTCompressionPropertyKey_SuggestedLookAheadFrameCount as String] != nil {
+                        lookAheadConfigured = true
+                    }
+                } else {
+                    onLog?(.warning, "VideoToolbox sanitized ConsistentQuality preset returned OSStatus \(applyStatus); applying explicit properties.")
+                }
             }
+        }
+
+        // Opportunistically request look-ahead analysis when no preset provided it (e.g. paravirtualized
+        // VM encoders that omit ConsistentQuality); ignore unsupported-property errors cleanly.
+        if !lookAheadConfigured {
+            _ = VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_SuggestedLookAheadFrameCount,
+                value: NSNumber(value: Self.defaultLookAheadFrameCount)
+            )
         }
 
         // 2. Apply explicit Main10, quality, offline throughput, and Genshin/Charlotte colorimetry properties.
@@ -705,19 +762,30 @@ public struct VideoToolboxEncoder: Sendable {
 
         try requireProperty(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main10_AutoLevel, name: "ProfileLevel (HEVC Main10)")
 
-        let cqfStatus = VTSessionSetProperty(
-            session,
-            key: kVTCompressionPropertyKey_ConstantQualityFactor,
-            value: NSNumber(value: qualityFactor)
-        )
-        if cqfStatus != noErr {
-            if cqfStatus == kVTPropertyNotSupportedErr {
+        // Only rely on macOS 27 ConstantQualityFactor when the encoder advertises ConsistentQuality;
+        // paravirtualized VM encoders on older hosts can accept ConstantQualityFactor with noErr while
+        // silently falling back to default bitrate control unless kVTCompressionPropertyKey_Quality is set.
+        let rateControlLabel: String
+        if consistentQualitySupported {
+            let cqfStatus = VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_ConstantQualityFactor,
+                value: NSNumber(value: qualityFactor)
+            )
+            if cqfStatus == noErr {
+                rateControlLabel = String(format: "ConstantQualityFactor=%.2f", qualityFactor)
+            } else if cqfStatus == kVTPropertyNotSupportedErr {
                 onLog?(.warning, "kVTCompressionPropertyKey_ConstantQualityFactor unsupported on this encoder; falling back to kVTCompressionPropertyKey_Quality.")
                 try requireProperty(kVTCompressionPropertyKey_Quality, NSNumber(value: qualityFactor), name: "Quality")
+                rateControlLabel = String(format: "Quality=%.2f", qualityFactor)
             } else {
                 VTCompressionSessionInvalidate(session)
                 throw EngineError.videoToolboxFailed("Failed to set ConstantQualityFactor=\(qualityFactor) (OSStatus \(cqfStatus)).")
             }
+        } else {
+            onLog?(.info, "VideoToolbox ConsistentQuality preset unavailable on this encoder; using kVTCompressionPropertyKey_Quality.")
+            try requireProperty(kVTCompressionPropertyKey_Quality, NSNumber(value: qualityFactor), name: "Quality")
+            rateControlLabel = String(format: "Quality=%.2f", qualityFactor)
         }
 
         try requireProperty(kVTCompressionPropertyKey_RealTime, kCFBooleanFalse, name: "RealTime")
@@ -742,16 +810,16 @@ public struct VideoToolboxEncoder: Sendable {
         }
 
         let usingHardware = (copySessionProperty(session, key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder) as? NSNumber)?.boolValue ?? false
-        let presetLabel = presetApplied ? "ConsistentQuality" : "default"
+        let presetLabel = presetApplied ? "ConsistentQuality(uncapped)" : "default"
         onLog?(
             .info,
             String(
-                format: "VideoToolbox HEVC Main10 initialized (%dx%d, hw=%@, preset=%@, ConstantQualityFactor=%.2f)",
+                format: "VideoToolbox HEVC Main10 initialized (%dx%d, hw=%@, preset=%@, %@)",
                 width,
                 height,
                 usingHardware ? "true" : "false",
                 presetLabel,
-                qualityFactor
+                rateControlLabel
             )
         )
         return session
@@ -810,7 +878,7 @@ public struct VideoToolboxEncoder: Sendable {
         return (CMTimeScale(num * multiplier), Int64(den * multiplier))
     }
 
-    private static func copySessionProperty(_ session: VTCompressionSession, key: CFString) -> CFTypeRef? {
+    internal static func copySessionProperty(_ session: VTCompressionSession, key: CFString) -> CFTypeRef? {
         var unmanaged: Unmanaged<CFTypeRef>?
         let status = withUnsafeMutablePointer(to: &unmanaged) { ptr in
             VTSessionCopyProperty(session, key: key, allocator: kCFAllocatorDefault, valueOut: ptr)

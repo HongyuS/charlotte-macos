@@ -2,10 +2,12 @@
 
 @testable import CharlotteEngine
 import CharlotteResources
+import CoreMedia
 import CoreVideo
 import Foundation
 import os
 import Testing
+import VideoToolbox
 
 private struct SyntheticTestError: Error, Sendable, Equatable {
     let message: String
@@ -319,13 +321,15 @@ struct PipelineAndVideoToolboxTests {
     // MARK: - Part 2: Native macOS 27 VideoToolboxEncoder Quality & Integrity Verification
 
     @Test
-    func `VideoToolboxEncoder ConstantQualityFactor calibration maps CRF smoothly with CRF 13 at 0.80`() {
-        #expect(abs(VideoToolboxEncoder.constantQualityFactor(forCRF: 13.0) - 0.80) < 0.0001)
+    func `VideoToolboxEncoder ConstantQualityFactor calibration maps CRF smoothly with CRF 13 at 0.85`() {
+        #expect(abs(VideoToolboxEncoder.constantQualityFactor(forCRF: 13.0) - 0.85) < 0.0001)
         #expect(abs(VideoToolboxEncoder.constantQualityFactor(forCRF: 0.0) - 0.95) < 0.0001)
         #expect(abs(VideoToolboxEncoder.constantQualityFactor(forCRF: 51.0) - 0.15) < 0.0001)
         #expect(abs(VideoToolboxEncoder.constantQualityFactor(forCRF: -10.0) - 0.95) < 0.0001)
         #expect(abs(VideoToolboxEncoder.constantQualityFactor(forCRF: 100.0) - 0.15) < 0.0001)
-        #expect(abs(VideoToolboxEncoder.constantQualityFactor(forCRF: .nan) - 0.80) < 0.0001)
+        #expect(abs(VideoToolboxEncoder.constantQualityFactor(forCRF: .nan) - 0.85) < 0.0001)
+        #expect(abs(VideoToolboxEncoder.constantQualityFactor(forCRF: .infinity) - 0.85) < 0.0001)
+        #expect(abs(VideoToolboxEncoder.constantQualityFactor(forCRF: -.infinity) - 0.85) < 0.0001)
 
         // Verify strict monotonicity across integer CRF 0...51.
         var prev: Float = 1.0
@@ -334,6 +338,96 @@ struct PipelineAndVideoToolboxTests {
             #expect(q >= 0.15 && q <= 0.95)
             #expect(q < prev)
             prev = q
+        }
+    }
+
+    @Test
+    func `VideoToolboxEncoder sanitizedConsistentQualityPreset strips VBV and bitrate caps while preserving LookAheadFrames`() {
+        let rawPreset: NSDictionary = [
+            kVTCompressionPropertyKey_ConstantQualityFactor as String: NSNumber(value: 0.5),
+            kVTCompressionPropertyKey_SuggestedLookAheadFrameCount as String: NSNumber(value: 8),
+            kVTCompressionPropertyKey_VBVMaxBitRate as String: NSNumber(value: 30_000_000),
+            kVTCompressionPropertyKey_VBVBufferDuration as String: NSNumber(value: 4.0),
+            kVTCompressionPropertyKey_VBVInitialDelayPercentage as String: NSNumber(value: 90.0),
+            kVTCompressionPropertyKey_AverageBitRate as String: NSNumber(value: 15_000_000),
+            kVTCompressionPropertyKey_DataRateLimits as String: [NSNumber(value: 2_000_000), NSNumber(value: 1.0)],
+            kVTCompressionPropertyKey_VariableBitRate as String: NSNumber(value: 20_000_000),
+            kVTCompressionPropertyKey_ConstantBitRate as String: NSNumber(value: 10_000_000),
+            "CustomNonCappingHint": NSNumber(value: true),
+        ]
+
+        let sanitized = VideoToolboxEncoder.sanitizedConsistentQualityPreset(rawPreset)
+
+        // All bitrate- and VBV-capping keys must be stripped.
+        #expect(sanitized[kVTCompressionPropertyKey_VBVMaxBitRate as String] == nil)
+        #expect(sanitized[kVTCompressionPropertyKey_VBVBufferDuration as String] == nil)
+        #expect(sanitized[kVTCompressionPropertyKey_VBVInitialDelayPercentage as String] == nil)
+        #expect(sanitized[kVTCompressionPropertyKey_AverageBitRate as String] == nil)
+        #expect(sanitized[kVTCompressionPropertyKey_DataRateLimits as String] == nil)
+        #expect(sanitized[kVTCompressionPropertyKey_VariableBitRate as String] == nil)
+        #expect(sanitized[kVTCompressionPropertyKey_ConstantBitRate as String] == nil)
+
+        // Beneficial non-capping quality keys must remain intact.
+        #expect((sanitized[kVTCompressionPropertyKey_SuggestedLookAheadFrameCount as String] as? NSNumber)?.intValue == 8)
+        let presetCQF = (sanitized[kVTCompressionPropertyKey_ConstantQualityFactor as String] as? NSNumber)?.doubleValue ?? -1
+        #expect(abs(presetCQF - 0.5) < 0.0001)
+        #expect((sanitized["CustomNonCappingHint"] as? NSNumber)?.boolValue == true)
+    }
+
+    @Test
+    func `VideoToolboxEncoder live 4K VTCompressionSession leaves VBVMaxBitRate uncapped and retains LookAheadFrames`() throws {
+        let qualityFactor = VideoToolboxEncoder.constantQualityFactor(forCRF: 13.0)
+        let logs = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let session = try VideoToolboxEncoder.createCompressionSession(
+            width: 3840,
+            height: 2160,
+            fpsNumerator: 30,
+            fpsDenominator: 1,
+            qualityFactor: qualityFactor,
+            onLog: { _, msg in
+                logs.withLock { $0.append(msg) }
+            }
+        )
+        defer { VTCompressionSessionInvalidate(session) }
+
+        // VBVMaxBitRate must NEVER be capped at 30_000_000 (0 or nil means uncapped/unset).
+        if let vbvMax = VideoToolboxEncoder.copySessionProperty(session, key: kVTCompressionPropertyKey_VBVMaxBitRate) as? NSNumber {
+            #expect(vbvMax.intValue == 0, "Expected uncapped VBVMaxBitRate (0), got \(vbvMax.intValue)")
+        }
+        // DataRateLimits must remain unset (nil or empty array on macOS 27 VTCompressionSession).
+        if let limits = VideoToolboxEncoder.copySessionProperty(session, key: kVTCompressionPropertyKey_DataRateLimits) as? NSArray {
+            #expect(limits.count == 0, "Expected empty DataRateLimits, got \(limits)")
+        }
+
+        let hostSupportsConsistentQuality = Self.hostAdvertisesConsistentQualityPreset(width: 3840, height: 2160)
+        let recordedLogs = logs.withLock { $0 }
+        let initLog = try #require(
+            recordedLogs.first { $0.contains("VideoToolbox HEVC Main10 initialized") },
+            "Expected VideoToolbox initialization log, got: \(recordedLogs)"
+        )
+
+        if hostSupportsConsistentQuality {
+            let lookAhead = (VideoToolboxEncoder.copySessionProperty(
+                session,
+                key: kVTCompressionPropertyKey_SuggestedLookAheadFrameCount
+            ) as? NSNumber)?.intValue
+            #expect(lookAhead == 8, "Expected LookAheadFrames=8 from sanitized ConsistentQuality preset, got \(String(describing: lookAhead))")
+
+            let appliedCQF = (VideoToolboxEncoder.copySessionProperty(
+                session,
+                key: kVTCompressionPropertyKey_ConstantQualityFactor
+            ) as? NSNumber)?.floatValue ?? -1
+            #expect(abs(appliedCQF - 0.85) < 0.001, "Expected ConstantQualityFactor=0.85, got \(appliedCQF)")
+            #expect(initLog.contains("preset=ConsistentQuality(uncapped)"))
+            #expect(initLog.contains("ConstantQualityFactor=0.85"))
+        } else {
+            let appliedQuality = (VideoToolboxEncoder.copySessionProperty(
+                session,
+                key: kVTCompressionPropertyKey_Quality
+            ) as? NSNumber)?.floatValue ?? -1
+            #expect(abs(appliedQuality - 0.85) < 0.001, "Expected fallback Quality=0.85, got \(appliedQuality)")
+            #expect(initLog.contains("preset=default"))
+            #expect(initLog.contains("Quality=0.85"))
         }
     }
 
@@ -393,23 +487,37 @@ struct PipelineAndVideoToolboxTests {
         #expect(leftovers.isEmpty)
         #expect(progressFrames.withLock { $0.last } == Int64(frameCount))
 
-        // Confirm macOS 27 ConsistentQuality preset & ConstantQualityFactor=0.80 were active on
-        // hardware Apple Silicon encoders (while allowing clean Quality fallback on virtualized VMs
-        // without hardware HEVC Media Engine).
+        // Confirm macOS 27 uncapped ConsistentQuality preset & ConstantQualityFactor=0.85 were active
+        // whenever the current host's HEVC encoder actually advertises kVTCompressionPreset_ConsistentQuality
+        // (while allowing clean Quality=0.85 fallback on paravirtualized VM runners or software encoders
+        // that omit ConsistentQuality from SupportedPresetDictionaries).
         let recordedLogs = logs.withLock { $0 }
         let initLog = try #require(
             recordedLogs.first { $0.contains("VideoToolbox HEVC Main10 initialized") },
             "Expected VideoToolbox initialization log, got: \(recordedLogs)"
         )
-        #expect(initLog.contains("ConstantQualityFactor=0.80"))
-        if initLog.contains("hw=true") {
+        let hostSupportsConsistentQuality = Self.hostAdvertisesConsistentQualityPreset(width: width, height: height)
+        if hostSupportsConsistentQuality {
             #expect(
-                initLog.contains("preset=ConsistentQuality"),
-                "Expected ConsistentQuality preset on hardware Apple Silicon encoder, got: \(initLog)"
+                initLog.contains("preset=ConsistentQuality(uncapped)"),
+                "Expected uncapped ConsistentQuality preset when advertised by host, got: \(initLog)"
+            )
+            #expect(
+                initLog.contains("ConstantQualityFactor=0.85"),
+                "Expected ConstantQualityFactor=0.85 when ConsistentQuality is supported, got: \(initLog)"
             )
             #expect(
                 !recordedLogs.contains { $0.contains("falling back") },
-                "Unexpected ConstantQualityFactor fallback on hardware encoder: \(recordedLogs)"
+                "Unexpected ConstantQualityFactor fallback when ConsistentQuality is advertised: \(recordedLogs)"
+            )
+        } else {
+            #expect(
+                initLog.contains("preset=default"),
+                "Expected preset=default when host does not advertise ConsistentQuality, got: \(initLog)"
+            )
+            #expect(
+                initLog.contains("Quality=0.85"),
+                "Expected Quality=0.85 fallback when ConsistentQuality is unavailable, got: \(initLog)"
             )
         }
 
@@ -1153,6 +1261,41 @@ struct PipelineAndVideoToolboxTests {
             ffmpegURL: ffmpegURL
         )
         return ivfURL
+    }
+
+    private static func hostAdvertisesConsistentQualityPreset(width: Int, height: Int) -> Bool {
+        let encoderSpec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
+        ]
+        let sourceAttributes: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            kCVPixelBufferWidthKey: width,
+            kCVPixelBufferHeightKey: height,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+        ]
+        var maybeSession: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(width),
+            height: Int32(height),
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: encoderSpec as CFDictionary,
+            imageBufferAttributes: sourceAttributes as CFDictionary,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &maybeSession
+        )
+        guard status == noErr, let session = maybeSession else { return false }
+        defer { VTCompressionSessionInvalidate(session) }
+        guard let presetsRef = VideoToolboxEncoder.copySessionProperty(
+            session,
+            key: kVTCompressionPropertyKey_SupportedPresetDictionaries
+        ),
+              let presetsDict = presetsRef as? NSDictionary else {
+            return false
+        }
+        return presetsDict[kVTCompressionPreset_ConsistentQuality as String] is NSDictionary
     }
 
     private static func repoRootURL() -> URL {
