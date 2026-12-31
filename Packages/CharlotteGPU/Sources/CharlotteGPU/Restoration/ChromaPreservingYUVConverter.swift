@@ -56,12 +56,6 @@ public final class ChromaPreservingYUVConverter: Sendable {
         var maxValue: Int32
     }
 
-    private struct NormalizePlaneParamsMetal {
-        var count: UInt32
-        var offset: Float
-        var scale: Float
-    }
-
     public init(context: GPUContext) {
         self.context = context
     }
@@ -329,8 +323,18 @@ public final class ChromaPreservingYUVConverter: Sendable {
             format: frame.format,
             range: frame.colorMetadata.range
         )
-        var yNormP = NormalizePlaneParamsMetal(count: UInt32(fullCount), offset: yOffset, scale: 1.0 / yScale)
-        var uvNormP = NormalizePlaneParamsMetal(count: UInt32(halfCount), offset: uvOffset, scale: 1.0 / uvScale)
+        var yNormP = GPUContext.NormalizePlaneParamsMetal(
+            count: UInt32(fullCount),
+            srcOffset: 0,
+            offset: yOffset,
+            scale: 1.0 / yScale
+        )
+        var uvNormP = GPUContext.NormalizePlaneParamsMetal(
+            count: UInt32(halfCount),
+            srcOffset: 0,
+            offset: uvOffset,
+            scale: 1.0 / uvScale
+        )
 
         var upHParams = BicubicParamsMetal(
             srcWidth: UInt32(cw), srcHeight: UInt32(ch),
@@ -369,17 +373,17 @@ public final class ChromaPreservingYUVConverter: Sendable {
             enc.setComputePipelineState(normPipe)
             enc.setBuffer(ySrc, offset: 0, index: 0)
             enc.setBuffer(yF32, offset: 0, index: 1)
-            enc.setBytes(&yNormP, length: MemoryLayout<NormalizePlaneParamsMetal>.size, index: 2)
+            enc.setBytes(&yNormP, length: MemoryLayout<GPUContext.NormalizePlaneParamsMetal>.size, index: 2)
             dispatch1D(normPipe, fullCount)
 
             enc.setBuffer(uSrc, offset: 0, index: 0)
             enc.setBuffer(uHalfF32, offset: 0, index: 1)
-            enc.setBytes(&uvNormP, length: MemoryLayout<NormalizePlaneParamsMetal>.size, index: 2)
+            enc.setBytes(&uvNormP, length: MemoryLayout<GPUContext.NormalizePlaneParamsMetal>.size, index: 2)
             dispatch1D(normPipe, halfCount)
 
             enc.setBuffer(vSrc, offset: 0, index: 0)
             enc.setBuffer(vHalfF32, offset: 0, index: 1)
-            enc.setBytes(&uvNormP, length: MemoryLayout<NormalizePlaneParamsMetal>.size, index: 2)
+            enc.setBytes(&uvNormP, length: MemoryLayout<GPUContext.NormalizePlaneParamsMetal>.size, index: 2)
             dispatch1D(normPipe, halfCount)
 
             for (srcHalf, dstFull) in [(uHalfF32, uFullF32), (vHalfF32, vFullF32)] {

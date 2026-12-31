@@ -95,7 +95,161 @@ kernel void gauss_blur_f32_to_u16_v(
     dst[y * w + x] = uint16_t(clamp(rint(sum / wsum), 0.0f, 65535.0f));
 }
 
-// MARK: - Plane Statistics & Normalization
+// MARK: - Plane Statistics, GPU Reductions & Normalization
+
+struct U16StatsPartial {
+    uint minVal;
+    uint maxVal;
+    ulong sum;
+};
+
+struct DetailMaskStats {
+    float minVal;
+    float invRange;
+    float avgNorm;
+    float _pad;
+};
+
+struct ReduceCountParams {
+    uint count;
+    uint numGroups;
+};
+
+struct QuantileParams {
+    ulong lowLimit;
+    ulong highLimit;
+};
+
+/// Exact IEEE-754 round-to-nearest-even conversion of `ulong(num) / uint(den)` to `float`.
+/// Matches `Float(Double(sum) / Double(count))` bit-for-bit for all `count < 2^28`.
+static inline float div_u64_u32_to_f32(ulong num, uint den) {
+    if (num == 0ul || den == 0u) return 0.0f;
+    ulong d = ulong(den);
+    ulong q = num / d;
+    ulong r = num % d;
+
+    int exp;
+    ulong mant;
+    ulong rem;
+    if (q > 0ul) {
+        exp = 31 - int(clz(uint(q)));
+        uint shift = uint(23 - exp);
+        ulong scaledR = r << shift;
+        mant = (q << shift) + (scaledR / d);
+        rem = scaledR % d;
+    } else {
+        exp = 0;
+        ulong cur = r;
+        while (cur < d) {
+            cur <<= 1ul;
+            exp -= 1;
+        }
+        ulong scaled = cur << 23ul;
+        mant = scaled / d;
+        rem = scaled % d;
+    }
+
+    ulong twiceRem = rem << 1ul;
+    if (twiceRem > d || (twiceRem == d && (mant & 1ul) != 0ul)) {
+        mant += 1ul;
+        if (mant == (1ul << 24ul)) {
+            mant >>= 1ul;
+            exp += 1;
+        }
+    }
+
+    int biasedExp = exp + 127;
+    if (biasedExp <= 0) return 0.0f;
+    uint bits = (uint(biasedExp) << 23u) | (uint(mant) & 0x7FFFFFu);
+    return as_type<float>(bits);
+}
+
+kernel void reduce_stats_u16_part1(
+    device const uint16_t* src [[buffer(0)]],
+    device U16StatsPartial* partials [[buffer(1)]],
+    constant ReduceCountParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tgId [[threadgroup_position_in_grid]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    uint localMin = 65535u;
+    uint localMax = 0u;
+    ulong localSum = 0ul;
+
+    uint stride = p.numGroups * tgSize;
+    for (uint i = tgId * tgSize + tid; i < p.count; i += stride) {
+        uint v = uint(src[i]);
+        localMin = min(localMin, v);
+        localMax = max(localMax, v);
+        localSum += ulong(v);
+    }
+
+    threadgroup uint tgMin[256];
+    threadgroup uint tgMax[256];
+    threadgroup ulong tgSum[256];
+    tgMin[tid] = localMin;
+    tgMax[tid] = localMax;
+    tgSum[tid] = localSum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint offset = tgSize >> 1u; offset > 0u; offset >>= 1u) {
+        if (tid < offset) {
+            tgMin[tid] = min(tgMin[tid], tgMin[tid + offset]);
+            tgMax[tid] = max(tgMax[tid], tgMax[tid + offset]);
+            tgSum[tid] += tgSum[tid + offset];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        partials[tgId] = U16StatsPartial{ tgMin[0], tgMax[0], tgSum[0] };
+    }
+}
+
+kernel void reduce_stats_u16_part2(
+    device const U16StatsPartial* partials [[buffer(0)]],
+    device DetailMaskStats* outStats [[buffer(1)]],
+    constant ReduceCountParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    uint localMin = 65535u;
+    uint localMax = 0u;
+    ulong localSum = 0ul;
+    if (tid < p.numGroups) {
+        U16StatsPartial item = partials[tid];
+        localMin = item.minVal;
+        localMax = item.maxVal;
+        localSum = item.sum;
+    }
+
+    threadgroup uint tgMin[256];
+    threadgroup uint tgMax[256];
+    threadgroup ulong tgSum[256];
+    tgMin[tid] = localMin;
+    tgMax[tid] = localMax;
+    tgSum[tid] = localSum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint offset = tgSize >> 1u; offset > 0u; offset >>= 1u) {
+        if (tid < offset) {
+            tgMin[tid] = min(tgMin[tid], tgMin[tid + offset]);
+            tgMax[tid] = max(tgMax[tid], tgMax[tid + offset]);
+            tgSum[tid] += tgSum[tid + offset];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        float minF = float(tgMin[0]);
+        float maxF = float(tgMax[0]);
+        float avgF = div_u64_u32_to_f32(tgSum[0], p.count);
+        float range = maxF - minF;
+        float invRange = (range > 0.0f) ? (1.0f / range) : 0.0f;
+        float avgNorm = (range > 0.0f) ? ((avgF - minF) * invRange) : 0.0f;
+        outStats[0] = DetailMaskStats{ minF, invRange, avgNorm, 0.0f };
+    }
+}
 
 kernel void normalize_u16_to_f32(
     device const uint16_t* src [[buffer(0)]],
@@ -108,6 +262,170 @@ kernel void normalize_u16_to_f32(
     float minVal = minAndInvRange.x;
     float invRange = minAndInvRange.y;
     dst[gid] = (invRange == 0.0f) ? 0.0f : (float(src[gid]) - minVal) * invRange;
+}
+
+kernel void normalize_u16_to_f32_from_stats(
+    device const uint16_t* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    device const DetailMaskStats* stats [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    DetailMaskStats st = stats[0];
+    dst[gid] = (st.invRange == 0.0f) ? 0.0f : (float(src[gid]) - st.minVal) * st.invRange;
+}
+
+kernel void reduce_minmax_f32_part1(
+    device const float* src [[buffer(0)]],
+    device float2* partials [[buffer(1)]],
+    constant ReduceCountParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tgId [[threadgroup_position_in_grid]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    float localMin = INFINITY;
+    float localMax = -INFINITY;
+
+    uint stride = p.numGroups * tgSize;
+    for (uint i = tgId * tgSize + tid; i < p.count; i += stride) {
+        float v = src[i];
+        if (v < localMin) localMin = v;
+        if (v > localMax) localMax = v;
+    }
+
+    threadgroup float tgMin[256];
+    threadgroup float tgMax[256];
+    tgMin[tid] = localMin;
+    tgMax[tid] = localMax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint offset = tgSize >> 1u; offset > 0u; offset >>= 1u) {
+        if (tid < offset) {
+            float oMin = tgMin[tid + offset];
+            float oMax = tgMax[tid + offset];
+            if (oMin < tgMin[tid]) tgMin[tid] = oMin;
+            if (oMax > tgMax[tid]) tgMax[tid] = oMax;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        partials[tgId] = float2(tgMin[0], tgMax[0]);
+    }
+}
+
+kernel void reduce_minmax_f32_part2(
+    device const float2* partials [[buffer(0)]],
+    device float2* outMinAndInvRange [[buffer(1)]],
+    constant ReduceCountParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    float localMin = INFINITY;
+    float localMax = -INFINITY;
+    if (tid < p.numGroups) {
+        float2 item = partials[tid];
+        localMin = item.x;
+        localMax = item.y;
+    }
+
+    threadgroup float tgMin[256];
+    threadgroup float tgMax[256];
+    tgMin[tid] = localMin;
+    tgMax[tid] = localMax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint offset = tgSize >> 1u; offset > 0u; offset >>= 1u) {
+        if (tid < offset) {
+            float oMin = tgMin[tid + offset];
+            float oMax = tgMax[tid + offset];
+            if (oMin < tgMin[tid]) tgMin[tid] = oMin;
+            if (oMax > tgMax[tid]) tgMax[tid] = oMax;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        float minV = tgMin[0];
+        float maxV = tgMax[0];
+        float invRange = (maxV > minV) ? (1.0f / (maxV - minV)) : 0.0f;
+        outMinAndInvRange[0] = float2(minV, invRange);
+    }
+}
+
+kernel void zero_u32(
+    device uint* dst [[buffer(0)]],
+    constant uint& count [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    dst[gid] = 0u;
+}
+
+kernel void compute_histogram_quantiles_65536(
+    device const uint* hist [[buffer(0)]],
+    device float2* outMinMax [[buffer(1)]],
+    constant QuantileParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    // 256 threads, each sums 256 consecutive bins -> 65536 bins total.
+    uint base = tid * 256u;
+    uint chunkSum = 0u;
+    for (uint j = 0u; j < 256u; ++j) {
+        chunkSum += hist[base + j];
+    }
+
+    threadgroup uint chunkSums[256];
+    threadgroup uint results[2];
+    chunkSums[tid] = chunkSum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        ulong acc = 0ul;
+        uint minBin = 0u;
+        for (uint c = 0u; c < 256u; ++c) {
+            ulong nextAcc = acc + ulong(chunkSums[c]);
+            if (nextAcc > p.lowLimit) {
+                uint cBase = c * 256u;
+                for (uint j = 0u; j < 256u; ++j) {
+                    acc += ulong(hist[cBase + j]);
+                    if (acc > p.lowLimit) {
+                        minBin = cBase + j;
+                        break;
+                    }
+                }
+                break;
+            }
+            acc = nextAcc;
+        }
+        results[0] = minBin;
+    } else if (tid == 1u) {
+        ulong acc = 0ul;
+        uint maxBin = 65535u;
+        for (int c = 255; c >= 0; --c) {
+            ulong nextAcc = acc + ulong(chunkSums[c]);
+            if (nextAcc > p.highLimit) {
+                uint cBase = uint(c) * 256u;
+                for (int j = 255; j >= 0; --j) {
+                    acc += ulong(hist[cBase + uint(j)]);
+                    if (acc > p.highLimit) {
+                        maxBin = cBase + uint(j);
+                        break;
+                    }
+                }
+                break;
+            }
+            acc = nextAcc;
+        }
+        results[1] = maxBin;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float scale = 1.0f / 65535.0f;
+        outMinMax[0] = float2(float(results[0]) * scale, float(results[1]) * scale);
+    }
 }
 
 // MARK: - Fast Retinex Downscale (Bilinear) & Upscale (Gaussian sigma=0.9, taps=3)
@@ -250,6 +568,27 @@ kernel void msr_combine_3scale_f32(
     dst[gid] = log(prod) * (1.0f / 3.0f);
 }
 
+kernel void msr_combine_3scale_f32_from_stats(
+    device const float* lumaNorm [[buffer(0)]],
+    device const float* g1 [[buffer(1)]],
+    device const float* g2 [[buffer(2)]],
+    device float* dst [[buffer(3)]],
+    constant uint& count [[buffer(4)]],
+    device const DetailMaskStats* stats [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    float avgNorm = stats[0].avgNorm;
+    float x = lumaNorm[gid];
+    float b1 = g1[gid];
+    float b2 = g2[gid];
+    float t1 = (b1 <= 0.0f) ? 1.0f : (x / b1 + 1.0f);
+    float t2 = (b2 <= 0.0f) ? 1.0f : (x / b2 + 1.0f);
+    float t3 = (avgNorm <= 0.0f) ? 1.0f : (x / avgNorm + 1.0f);
+    float prod = max(t1 * t2 * t3, 1e-30f);
+    dst[gid] = log(prod) * (1.0f / 3.0f);
+}
+
 kernel void normalize_and_histogram_f32(
     device float* msr [[buffer(0)]],
     device atomic_uint* histogram [[buffer(1)]],
@@ -265,6 +604,22 @@ kernel void normalize_and_histogram_f32(
     atomic_fetch_add_explicit(&histogram[bin], 1u, memory_order_relaxed);
 }
 
+kernel void normalize_and_histogram_f32_from_stats(
+    device float* msr [[buffer(0)]],
+    device atomic_uint* histogram [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    device const float2* minAndInvRangeBuf [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    float2 minAndInvRange = minAndInvRangeBuf[0];
+    float v = (minAndInvRange.y == 0.0f) ? 0.0f : (msr[gid] - minAndInvRange.x) * minAndInvRange.y;
+    v = clamp(v, 0.0f, 1.0f);
+    msr[gid] = v;
+    uint bin = min(uint(v * 65535.0f + 0.5f), 65535u);
+    atomic_fetch_add_explicit(&histogram[bin], 1u, memory_order_relaxed);
+}
+
 kernel void quantile_stretch_f32_to_u16(
     device const float* msrNorm [[buffer(0)]],
     device uint16_t* dst [[buffer(1)]],
@@ -273,6 +628,22 @@ kernel void quantile_stretch_f32_to_u16(
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= count) return;
+    float lo = psmMinMax.x;
+    float hi = psmMinMax.y;
+    float x = msrNorm[gid];
+    float bal = (hi <= lo) ? x : (x - lo) / (hi - lo);
+    dst[gid] = uint16_t(clamp(rint(bal * 65535.0f), 0.0f, 65535.0f));
+}
+
+kernel void quantile_stretch_f32_to_u16_from_buf(
+    device const float* msrNorm [[buffer(0)]],
+    device uint16_t* dst [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    device const float2* psmMinMaxBuf [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    float2 psmMinMax = psmMinMaxBuf[0];
     float lo = psmMinMax.x;
     float hi = psmMinMax.y;
     float x = msrNorm[gid];

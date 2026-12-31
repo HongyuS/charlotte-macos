@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import CharlotteGPU
+@testable import CharlotteGPU
 import Darwin
 import Foundation
 import Testing
@@ -471,5 +471,197 @@ struct RestorationStageTests {
         // Without autoreleasepool draining, 60 frames of 256x144 leaked >50 MB on the cooperative pool;
         // with deterministic per-frame draining, net growth stays tiny (<25 MB even with concurrent test noise).
         #expect(growthBytes < 25 * 1024 * 1024)
+    }
+
+    @Test func `Single-CB GPU-reduction DetailMask matches CPU-reduction reference bit-for-bit`() throws {
+        let context = try GPUContext()
+        let stage = DetailMaskStage(context: context, configuration: .charlotteDefault)
+
+        for (w, h) in [(160, 96), (129, 97), (32, 32)] {
+            var luma = [UInt16](repeating: 0, count: w * h)
+            for y in 0..<h {
+                for x in 0..<w {
+                    var v = 12000 + ((y * 197 + x * 83) % 30000)
+                    if x >= w / 2 && x <= w / 2 + 3 && y >= h / 4 && y <= (3 * h) / 4 {
+                        v = 56000
+                    }
+                    luma[y * w + x] = UInt16(v)
+                }
+            }
+            let lumaData = YUV420Frame.packUInt16LE(luma)
+            let gpuMask = try stage.computeMask(luma16: lumaData, width: w, height: h)
+            let refMask = try stage.computeMaskReferenceCPUStats(luma16: lumaData, width: w, height: h)
+            #expect(gpuMask == refMask)
+        }
+
+        // Also check near-zero average (q == 0 branch in div_u64_u32_to_f32!) and flat plane.
+        var sparse = [UInt16](repeating: 0, count: 64 * 64)
+        sparse[17] = 1
+        sparse[2000] = 3
+        let sparseData = YUV420Frame.packUInt16LE(sparse)
+        #expect(try stage.computeMask(luma16: sparseData, width: 64, height: 64)
+            == stage.computeMaskReferenceCPUStats(luma16: sparseData, width: 64, height: 64))
+    }
+
+    @Test func `Single-CB restoreToGPUBuffers and restoreRawYUV420P8ToGPUBuffers match restoreWithIntermediates bit-for-bit`() async throws {
+        let context = try GPUContext()
+
+        let configs: [RestorationConfiguration] = [
+            .charlotteDefault,
+            RestorationConfiguration(
+                deblock: DeblockQEDConfiguration(quant1: 24, quant2: 26, chromaMode: 1),
+                detailMask: .charlotteDefault,
+                deband: .charlotteDefault,
+                finalize: .charlotteDefault
+            ),
+            RestorationConfiguration(
+                deblock: DeblockQEDConfiguration(quant1: 0, quant2: 0, chromaMode: 0),
+                detailMask: .charlotteDefault,
+                deband: PlaceboDebandConfiguration(passes: []),
+                finalize: Finalize10BitConfiguration(enableRandomDither: true, clampToLimitedRange: false)
+            ),
+        ]
+
+        for config in configs {
+            let pipeline = MetalRestorationPipeline(context: context, configuration: config)
+
+            for (w, h) in [(160, 96), (129, 97)] {
+                let cw = (w + 1) / 2
+                let ch = (h + 1) / 2
+                var y8 = [UInt8](repeating: 0, count: w * h)
+                for y in 0..<h {
+                    for x in 0..<w {
+                        var v = 24 + ((y / 8) * 5 + (x / 8) * 3) % 190
+                        if x >= w / 2 && x <= w / 2 + 2 && y >= 10 && y < h - 10 {
+                            v = 230
+                        }
+                        y8[y * w + x] = UInt8(v)
+                    }
+                }
+                var u8 = [UInt8](repeating: 0, count: cw * ch)
+                var v8 = [UInt8](repeating: 0, count: cw * ch)
+                for cy in 0..<ch {
+                    for cx in 0..<cw {
+                        u8[cy * cw + cx] = UInt8(90 + ((cx / 4 + cy / 4) * 7) % 80)
+                        v8[cy * cw + cx] = UInt8(110 + ((cx * 3 + cy * 5) % 70))
+                    }
+                }
+
+                for range in ColorRange.allCases {
+                    let meta = ColorMetadata(primaries: .bt709, transfer: .bt709, matrix: .smpte170m, range: range)
+                    let frame = try YUV420Frame(
+                        width: w, height: h, format: .yuv420p8, colorMetadata: meta,
+                        yPlane: Data(y8), uPlane: Data(u8), vPlane: Data(v8)
+                    )
+                    let rawContiguous = frame.contiguousData()
+
+                    let ref = try await pipeline.restoreWithIntermediates(frame: frame, frameIndex: 5).final10
+                    let viaFrame = try pipeline.restoreToGPUBuffers(frame: frame, frameIndex: 5, waitUntilCompleted: true)
+                    let viaRawSync = try pipeline.restoreRawYUV420P8ToGPUBuffers(
+                        contiguousData: rawContiguous, width: w, height: h, colorMetadata: meta,
+                        frameIndex: 5, waitUntilCompleted: true
+                    )
+                    let viaRawAsync = try pipeline.restoreRawYUV420P8ToGPUBuffers(
+                        contiguousData: rawContiguous, width: w, height: h, colorMetadata: meta,
+                        frameIndex: 5, waitUntilCompleted: false
+                    )
+
+                    #expect(try viaFrame.toYUV420Frame() == ref)
+                    #expect(try viaRawSync.toYUV420Frame() == ref)
+                    #expect(try viaRawAsync.toYUV420Frame() == ref)
+                    #expect(try viaRawSync.toContiguousYUV420P10() == ref.contiguousData())
+                    #expect(try viaRawAsync.toContiguousYUV420P10() == ref.contiguousData())
+                }
+            }
+        }
+    }
+
+    @Test func `Single-threadgroup deblock_wavefront_tg_16 matches multi-dispatch deblock_wavefront_16 bit-for-bit`() throws {
+        let context = try GPUContext()
+        let stage = DeblockQEDStage(context: context, configuration: .charlotteDefault)
+
+        for (w, h) in [(160, 96), (129, 97)] {
+            var y16 = [UInt16](repeating: 0, count: w * h)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let blk = ((x / 4) * 3 + (y / 4) * 5) & 3
+                    y16[y * w + x] = UInt16(18000 + blk * 750 + ((x + y) & 3) * 120)
+                }
+            }
+            let srcData = YUV420Frame.packUInt16LE(y16)
+            let tgOut = try stage.processPlane16(planeData: srcData, width: w, height: h, isChroma: false)
+            let waveOut = try stage.processPlane16MultiDispatchReference(planeData: srcData, width: w, height: h)
+            #expect(tgOut == waveOut)
+        }
+    }
+
+    @Test func `DeblockQED multi-dispatch fallback handles tall frames over 4096px bit-for-bit`() throws {
+        let context = try GPUContext()
+        let stage = DeblockQEDStage(context: context, configuration: .charlotteDefault)
+
+        // 16x4100 has blocksY = 1025 > 1024, exercising the multi-dispatch fallback in both encodePlanes16 and encodePlane16.
+        let w = 16
+        let h = 4100
+        let cw = w / 2
+        let ch = h / 2
+
+        var y16 = [UInt16](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let blk = ((x / 4) * 3 + (y / 4) * 5) & 3
+                y16[y * w + x] = UInt16(18000 + blk * 750 + ((x + y) & 3) * 120)
+            }
+        }
+        var u16 = [UInt16](repeating: 0, count: cw * ch)
+        var v16 = [UInt16](repeating: 0, count: cw * ch)
+        for cy in 0..<ch {
+            for cx in 0..<cw {
+                let blk = ((cx / 4) + (cy / 4)) & 1
+                u16[cy * cw + cx] = blk == 0 ? 32000 : 32700
+                v16[cy * cw + cx] = blk == 0 ? 33000 : 32300
+            }
+        }
+
+        let yData = YUV420Frame.packUInt16LE(y16)
+        let uData = YUV420Frame.packUInt16LE(u16)
+        let vData = YUV420Frame.packUInt16LE(v16)
+        let frame16 = try YUV420Frame(
+            width: w, height: h, format: .yuv420p16,
+            yPlane: yData, uPlane: uData, vPlane: vData
+        )
+
+        let processedFrame = try stage.process(frame: frame16)
+        let refY = try stage.processPlane16MultiDispatchReference(planeData: yData, width: w, height: h)
+        let refU = try stage.processPlane16MultiDispatchReference(planeData: uData, width: cw, height: ch)
+        let refV = try stage.processPlane16MultiDispatchReference(planeData: vData, width: cw, height: ch)
+        let singlePlaneY = try stage.processPlane16(planeData: yData, width: w, height: h, isChroma: false)
+
+        #expect(processedFrame.yPlane == refY)
+        #expect(processedFrame.uPlane == refU)
+        #expect(processedFrame.vPlane == refV)
+        #expect(singlePlaneY == refY)
+    }
+
+    @Test func `MetalRestorationPipeline handles minimum 1x1 dimensions cleanly and bit-exact`() async throws {
+        let context = try GPUContext()
+        let pipeline = MetalRestorationPipeline(context: context)
+
+        let frame1x1 = try YUV420Frame(
+            width: 1, height: 1, format: .yuv420p8,
+            yPlane: Data([120]), uPlane: Data([128]), vPlane: Data([128])
+        )
+        let raw = frame1x1.contiguousData()
+
+        let ref = try await pipeline.restoreWithIntermediates(frame: frame1x1, frameIndex: 0).final10
+        let direct = try await pipeline.restore(frame: frame1x1, frameIndex: 0)
+        let fromRawAsync = try pipeline.restoreRawYUV420P8ToGPUBuffers(
+            contiguousData: raw, width: 1, height: 1, frameIndex: 0, waitUntilCompleted: false
+        )
+        let buffers = try fromRawAsync.completedBuffers()
+
+        #expect(direct == ref)
+        #expect(try fromRawAsync.toYUV420Frame() == ref)
+        #expect(try fromRawAsync.toContiguousYUV420P10() == ref.contiguousData())
+        #expect(buffers.y10.length >= 2)
     }
 }

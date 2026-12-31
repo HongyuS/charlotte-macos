@@ -6,7 +6,7 @@ import Darwin
 import Foundation
 import Testing
 
-@Suite("ArtCNN MPSGraph Upscaler Tests")
+@Suite("ArtCNN MPSGraph Upscaler Tests", .serialized)
 struct ArtCNNUpscalerTests {
     @Test(arguments: [
         (YUVPixelFormat.yuv420p8, UInt16(120), UInt16(90), UInt16(200)),
@@ -311,5 +311,230 @@ struct ArtCNNUpscalerTests {
 
         upscaler.clearExecutableCache()
         #expect(upscaler.cachedExecutableCount == 0)
+    }
+
+    @Test func `Fast UnsafePointer Floyd-Steinberg dither is bit-exact against scalar reference`() {
+        for (w, h) in [(1, 3), (15, 7), (63, 31), (128, 64)] {
+            var samples = SyntheticArtCNNFactory.makeHighContrastLuma(width: w, height: h)
+            // Inject extreme ringing, NaN, +Inf, -Inf, -0.0
+            if samples.count >= 6 {
+                samples[0] = .nan
+                samples[1] = .infinity
+                samples[2] = -.infinity
+                samples[3] = 2.35
+                samples[4] = -1.25
+                samples[5] = -0.0
+            }
+
+            for range in ColorRange.allCases {
+                let ref = ArtCNNUpscaler.floydSteinbergDitherTo10BitReference(
+                    luma: samples, width: w, height: h, range: range
+                )
+                let fast = ArtCNNUpscaler.floydSteinbergDitherTo10Bit(
+                    luma: samples, width: w, height: h, range: range
+                )
+                #expect(fast == ref)
+
+                // Also test odd-byte-offset (unaligned) destination buffer fallback path.
+                var unaligned = Data(count: w * h * 2 + 1)
+                samples.withUnsafeBufferPointer { src in
+                    unaligned.withUnsafeMutableBytes { raw in
+                        ArtCNNUpscaler.floydSteinbergDitherTo10Bit(
+                            luma: src.baseAddress!,
+                            width: w,
+                            height: h,
+                            range: range,
+                            destinationBytes: raw.baseAddress!.advanced(by: 1)
+                        )
+                    }
+                }
+                #expect(Data(unaligned.dropFirst()) == ref)
+            }
+        }
+    }
+
+    @Test func `Zero-copy upscaleGPUPhase and finishDither match reference bit-for-bit across full, tiled, FP32, FP16, limited and full range`() async throws {
+        let context = try GPUContext()
+        let weights = SyntheticArtCNNFactory.makeCoupled27LayerInitializers()
+        let restoration = MetalRestorationPipeline(context: context)
+
+        for (srcW, srcH, targetH) in [(64, 48, 96), (64, 48, 72), (63, 31, 62), (48, 32, 32)] {
+            let cw = (srcW + 1) / 2
+            let ch = (srcH + 1) / 2
+            var y8 = [UInt8](repeating: 0, count: srcW * srcH)
+            for y in 0..<srcH {
+                for x in 0..<srcW {
+                    y8[y * srcW + x] = UInt8(20 + ((x * 7 + y * 11) % 210))
+                }
+            }
+            var u8 = [UInt8](repeating: 0, count: cw * ch)
+            var v8 = [UInt8](repeating: 0, count: cw * ch)
+            for i in 0..<(cw * ch) {
+                u8[i] = UInt8(60 + (i * 5) % 140)
+                v8[i] = UInt8(80 + (i * 9) % 120)
+            }
+
+            for range in ColorRange.allCases {
+                let meta = ColorMetadata(primaries: .bt709, transfer: .bt709, matrix: .smpte170m, range: range)
+                let frame8 = try YUV420Frame(
+                    width: srcW, height: srcH, format: .yuv420p8, colorMetadata: meta,
+                    yPlane: Data(y8), uPlane: Data(u8), vPlane: Data(v8)
+                )
+                let raw8 = frame8.contiguousData()
+
+                for precision in ArtCNNPrecision.allCases {
+                    for tiling in [ArtCNNTilingMode.disabled, ArtCNNTilingMode.tiled2x2(overlap: 32)] {
+                        let upscaler = try ArtCNNUpscaler(
+                            context: context,
+                            initializers: weights,
+                            configuration: ArtCNNConfiguration(precision: precision, tiling: tiling)
+                        )
+
+                        // 1. Frame vs RawYUV420P8 vs upscale() parity
+                        let refUpscaled = try await upscaler.upscale(frame: frame8, targetHeight: targetH)
+                        let gpuFromRaw = try upscaler.upscaleGPUPhase(
+                            rawYUV420P8: raw8, width: srcW, height: srcH, colorMetadata: meta, targetHeight: targetH
+                        )
+                        let rawContiguousOut = try upscaler.finishDitherToContiguousYUV420P10(gpuFromRaw)
+                        let rawFrameOut = try upscaler.finishDitherToFrame(gpuFromRaw)
+                        #expect(rawFrameOut == refUpscaled)
+                        #expect(rawContiguousOut == refUpscaled.contiguousData())
+
+                        // 2. Chained RestoredGPUBuffers (waitUntilCompleted: true AND false!) vs restored YUV420Frame
+                        let restoredSync = try restoration.restoreRawYUV420P8ToGPUBuffers(
+                            contiguousData: raw8, width: srcW, height: srcH, colorMetadata: meta,
+                            frameIndex: 3, waitUntilCompleted: true
+                        )
+                        let restoredFrame = try restoredSync.toYUV420Frame()
+                        let refFromRestoredFrame = try await upscaler.upscale(frame: restoredFrame, targetHeight: targetH)
+
+                        let gpuFromRestoredSync = try upscaler.upscaleGPUPhase(from: restoredSync, targetHeight: targetH)
+                        let outFromRestoredSync = try upscaler.finishDitherToContiguousYUV420P10(gpuFromRestoredSync)
+                        #expect(outFromRestoredSync == refFromRestoredFrame.contiguousData())
+
+                        let restoredAsync = try restoration.restoreRawYUV420P8ToGPUBuffers(
+                            contiguousData: raw8, width: srcW, height: srcH, colorMetadata: meta,
+                            frameIndex: 3, waitUntilCompleted: false
+                        )
+                        let gpuFromRestoredAsync = try upscaler.upscaleGPUPhase(from: restoredAsync, targetHeight: targetH)
+                        let outFromRestoredAsync = try upscaler.finishDitherToContiguousYUV420P10(gpuFromRestoredAsync)
+                        #expect(outFromRestoredAsync == refFromRestoredFrame.contiguousData())
+
+                        // 3. Exact 2x luma cross-check against independent upscaleLumaRaw + scalar reference dither
+                        if targetH == srcH * 2 && precision == .fp32 {
+                            let invLimited: Float = 1.0 / 876.0
+                            let invFull: Float = 1.0 / 1023.0
+                            let lumaNorm = restoredFrame.planeSamples(restoredFrame.yPlane).map { sample -> Float in
+                                switch range {
+                                case .limited: return (Float(sample) - 64.0) * invLimited
+                                case .full: return Float(sample) * invFull
+                                }
+                            }
+                            let rawDoubled = try await upscaler.upscaleLumaRaw(lumaNorm, width: srcW, height: srcH)
+                            let expectedY10 = ArtCNNUpscaler.floydSteinbergDitherTo10BitReference(
+                                luma: rawDoubled, width: srcW * 2, height: srcH * 2, range: range
+                            )
+                            #expect(refFromRestoredFrame.yPlane == expectedY10)
+                        }
+                        upscaler.clearExecutableCache()
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func `Cross-queue upscaleGPUPhase synchronizes async RestoredGPUBuffers from another GPUContext cleanly`() async throws {
+        let ctxA = try GPUContext()
+        let ctxB = try GPUContext()
+        #expect(ctxA.commandQueue !== ctxB.commandQueue)
+
+        let restorationA = MetalRestorationPipeline(context: ctxA)
+        let weights = SyntheticArtCNNFactory.makeCoupled27LayerInitializers()
+        let upscalerA = try ArtCNNUpscaler(
+            context: ctxA,
+            initializers: weights,
+            configuration: ArtCNNConfiguration(precision: .fp32, tiling: .disabled)
+        )
+        let upscalerB = try ArtCNNUpscaler(
+            context: ctxB,
+            initializers: weights,
+            configuration: ArtCNNConfiguration(precision: .fp32, tiling: .disabled)
+        )
+        defer {
+            upscalerA.clearExecutableCache()
+            upscalerB.clearExecutableCache()
+        }
+
+        let w = 64, h = 48
+        let cw = w / 2, ch = h / 2
+        var raw = Data(count: w * h + 2 * cw * ch)
+        raw.withUnsafeMutableBytes { buf in
+            let p = buf.bindMemory(to: UInt8.self)
+            for i in 0..<(w * h) { p[i] = UInt8(32 + (i * 13) % 180) }
+            for i in (w * h)..<(w * h + 2 * cw * ch) { p[i] = UInt8(96 + (i * 7) % 64) }
+        }
+
+        // Produce reference on same context (sync).
+        let restoredSync = try restorationA.restoreRawYUV420P8ToGPUBuffers(
+            contiguousData: raw, width: w, height: h, frameIndex: 2, waitUntilCompleted: true
+        )
+        let refOut = try upscalerA.finishDitherToContiguousYUV420P10(
+            try upscalerA.upscaleGPUPhase(from: restoredSync, targetHeight: 96)
+        )
+
+        // Produce async RestoredGPUBuffers on ctxA, then consume on ctxB's distinct MTLCommandQueue.
+        let restoredAsyncA = try restorationA.restoreRawYUV420P8ToGPUBuffers(
+            contiguousData: raw, width: w, height: h, frameIndex: 2, waitUntilCompleted: false
+        )
+        let crossGPUOut = try upscalerB.upscaleGPUPhase(from: restoredAsyncA, targetHeight: 96)
+        let chromaBufs = try crossGPUOut.completedChromaBuffers()
+        #expect(chromaBufs.u10.length >= crossGPUOut.chromaByteCount)
+        #expect(chromaBufs.v10.length >= crossGPUOut.chromaByteCount)
+
+        let crossData = try upscalerB.finishDitherToContiguousYUV420P10(crossGPUOut)
+        #expect(crossData == refOut)
+    }
+
+    @Test func `ArtCNNUpscaler handles minimum 1x1 dimensions cleanly across 2x and 1x targets`() async throws {
+        let context = try GPUContext()
+        let restoration = MetalRestorationPipeline(context: context)
+        let upscaler = try ArtCNNUpscaler(
+            context: context,
+            initializers: SyntheticArtCNNFactory.makeIdentityInitializers(),
+            configuration: ArtCNNConfiguration(precision: .fp32, tiling: .disabled)
+        )
+        defer { upscaler.clearExecutableCache() }
+
+        let frame1x1 = try YUV420Frame(
+            width: 1, height: 1, format: .yuv420p8,
+            yPlane: Data([120]), uPlane: Data([90]), vPlane: Data([200])
+        )
+        let raw = frame1x1.contiguousData()
+
+        for targetH in [2, 1] {
+            let expectedW = targetH
+            let viaUpscale = try await upscaler.upscale(frame: frame1x1, targetHeight: targetH)
+            #expect(viaUpscale.width == expectedW)
+            #expect(viaUpscale.height == targetH)
+            #expect(viaUpscale.format == .yuv420p10)
+            #expect(abs(Int(viaUpscale.ySample(x: 0, y: 0)) - 480) <= 1)
+            #expect(abs(Int(viaUpscale.uSample(x: 0, y: 0)) - 360) <= 1)
+            #expect(abs(Int(viaUpscale.vSample(x: 0, y: 0)) - 800) <= 1)
+
+            let viaRaw = try upscaler.upscaleGPUPhase(
+                rawYUV420P8: raw, width: 1, height: 1, targetHeight: targetH
+            )
+            #expect(try upscaler.finishDitherToContiguousYUV420P10(viaRaw) == viaUpscale.contiguousData())
+            #expect(try upscaler.finishDitherToFrame(viaRaw) == viaUpscale)
+
+            let restored = try restoration.restoreRawYUV420P8ToGPUBuffers(
+                contiguousData: raw, width: 1, height: 1, frameIndex: 0, waitUntilCompleted: false
+            )
+            let fromRestored = try upscaler.upscaleGPUPhase(from: restored, targetHeight: targetH)
+            let fromRestoredFrame = try upscaler.finishDitherToFrame(fromRestored)
+            #expect(fromRestoredFrame.width == expectedW)
+            #expect(fromRestoredFrame.height == targetH)
+            #expect(try upscaler.finishDitherToContiguousYUV420P10(fromRestored) == fromRestoredFrame.contiguousData())
+        }
     }
 }

@@ -53,6 +53,59 @@ public enum ArtCNNResolvedTiling: Sendable, Equatable {
     case tiled2x2(overlap: Int)
 }
 
+/// GPU-phase output from ``ArtCNNUpscaler/upscaleGPUPhase(from:targetHeight:)`` or
+/// ``ArtCNNUpscaler/upscaleGPUPhase(frame:targetHeight:)``.
+///
+/// `lumaFP32Buf` is already completed and coherent for immediate CPU Floyd-Steinberg dithering via
+/// ``ArtCNNUpscaler/finishDitherToContiguousYUV420P10(_:)`` or ``ArtCNNUpscaler/finishDitherToFrame(_:)``,
+/// while `u10Buf` and `v10Buf` may still be completing asynchronously on the GPU so chroma scaling
+/// overlaps with CPU luma dithering (and next-frame GPU work). Access coherent chroma buffers safely
+/// via ``completedChromaBuffers()`` (or after ``waitForChroma()``).
+public struct ArtCNNGPUOutput: @unchecked Sendable {
+    public let lumaFP32Buf: any MTLBuffer
+    internal let u10Buf: any MTLBuffer
+    internal let v10Buf: any MTLBuffer
+    public let width: Int
+    public let height: Int
+    public let chromaWidth: Int
+    public let chromaHeight: Int
+    public let colorMetadata: ColorMetadata
+
+    internal let chromaCommandBuffer: (any MTLCommandBuffer)?
+
+    /// Expected byte length of the 10-bit luma (`Y`) plane (`width * height * 2`).
+    public var lumaByteCount: Int { width * height * 2 }
+
+    /// Expected byte length of each 10-bit chroma (`U` or `V`) plane (`chromaWidth * chromaHeight * 2`).
+    public var chromaByteCount: Int { chromaWidth * chromaHeight * 2 }
+
+    /// Expected total contiguous `YUV420P10` byte length (`Y + U + V`).
+    public var totalByteCount: Int { lumaByteCount + 2 * chromaByteCount }
+
+    /// Waits for the asynchronous GPU chroma scaling command buffer (if still in flight) and throws on GPU error.
+    public func waitForChroma() throws {
+        try autoreleasepool {
+            guard let cb = chromaCommandBuffer else { return }
+            cb.waitUntilCompleted()
+            if let error = cb.error {
+                throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaScale", reason: error.localizedDescription)
+            }
+            if cb.status == .error {
+                throw CharlotteGPUError.executionFailed(
+                    stage: "ArtCNN.chromaScale",
+                    reason: "Chroma scaling command buffer finished with status .error."
+                )
+            }
+        }
+    }
+
+    /// Waits for asynchronous GPU chroma scaling to complete and returns coherent 10-bit `U` and `V` buffers.
+    public func completedChromaBuffers() throws -> (u10: any MTLBuffer, v10: any MTLBuffer) {
+        try waitForChroma()
+        return (u10Buf, v10Buf)
+    }
+}
+
 /// Native Apple Silicon `MPSGraph` implementation of `ArtCNN_R8F64` 2× luma super-resolution
 /// plus Lanczos-3 scaling, Floyd-Steinberg error-diffusion dithering, and chroma scaling (`vs/upscale.py`).
 ///
@@ -80,10 +133,15 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         var sitingOffset: Float
     }
 
-    private struct NormalizePlaneParamsMetal {
-        var count: UInt32
-        var offset: Float
-        var scale: Float
+    private struct TileCopyParamsMetal {
+        var srcWidth: UInt32
+        var dstWidth: UInt32
+        var srcX0: UInt32
+        var srcY0: UInt32
+        var dstX0: UInt32
+        var dstY0: UInt32
+        var copyWidth: UInt32
+        var copyHeight: UInt32
     }
 
     private struct ExecutableCacheState {
@@ -255,221 +313,516 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
                 throw CharlotteGPUError.invalidPlaneSize(plane: "LumaFP32", expected: width * height, actual: luma.count)
             }
 
-            switch resolvedTilingPlan(width: width, height: height) {
-            case .fullFrame:
-                return try runSingleTile(luma, width: width, height: height)
-            case let .tiled2x2(overlap):
-                return try runTiled2x2(luma, width: width, height: height, overlap: overlap)
+            let inF32Bytes = luma.count * MemoryLayout<Float>.size
+            let inF32Buf = try context.makeSharedBuffer(length: inF32Bytes)
+            luma.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    inF32Buf.contents().copyMemory(from: base, byteCount: inF32Bytes)
+                }
             }
+
+            let outBuf = try runArtCNNLumaPipeline(
+                inputSource: .rawFP32Buffer(inF32Buf),
+                srcWidth: width,
+                srcHeight: height,
+                targetWidth: width * 2,
+                targetHeight: height * 2,
+                priorRestored: nil,
+                chromaSubmission: nil
+            )
+
+            let outCount = (width * 2) * (height * 2)
+            var outFP32 = [Float](repeating: 0, count: outCount)
+            let ptr = outBuf.contents().assumingMemoryBound(to: Float.self)
+            outFP32.withUnsafeMutableBufferPointer { dst in
+                dst.baseAddress?.update(from: ptr, count: outCount)
+            }
+            return outFP32
+        }
+    }
+
+    /// Runs the GPU phase of `ArtCNN_R8F64` upscaling directly from GPU-resident ``RestoredGPUBuffers``
+    /// with **zero intermediate CPU readbacks or copies**.
+    ///
+    /// Returns ``ArtCNNGPUOutput`` as soon as luma (`ArtCNN` + optional `Lanczos-3`) finishes on GPU while
+    /// chroma scaling (`U` and `V` in a single command buffer) completes asynchronously in the background.
+    /// Feed the result to ``finishDitherToContiguousYUV420P10(_:)`` or ``finishDitherToFrame(_:)`` (optionally
+    /// on a concurrent worker thread while the GPU processes frame `N+1`).
+    public func upscaleGPUPhase(from restored: RestoredGPUBuffers, targetHeight: Int) throws -> ArtCNNGPUOutput {
+        try autoreleasepool {
+            try Task.checkCancellation()
+            guard restored.y10Buf.device === context.device,
+                  restored.u10Buf.device === context.device,
+                  restored.v10Buf.device === context.device else {
+                throw CharlotteGPUError.executionFailed(
+                    stage: "ArtCNN.upscaleGPUPhase",
+                    reason: "RestoredGPUBuffers belong to a different MTLDevice than ArtCNNUpscaler."
+                )
+            }
+            if restored.pendingCommandBuffer != nil && restored.commandQueue !== context.commandQueue {
+                try restored.waitUntilCompleted()
+            }
+            return try upscaleGPUPhaseCore(
+                ySrcBuf: restored.y10Buf,
+                yElemOffset: 0,
+                uSrcBuf: restored.u10Buf,
+                uElemOffset: 0,
+                vSrcBuf: restored.v10Buf,
+                vElemOffset: 0,
+                srcWidth: restored.width,
+                srcHeight: restored.height,
+                srcFormat: .yuv420p10,
+                colorMetadata: restored.colorMetadata,
+                targetHeight: targetHeight,
+                priorRestored: restored
+            )
+        }
+    }
+
+    /// Runs the GPU phase of `ArtCNN_R8F64` upscaling from a ``YUV420Frame`` with zero intermediate `[Float]` CPU copies.
+    public func upscaleGPUPhase(frame: YUV420Frame, targetHeight: Int) throws -> ArtCNNGPUOutput {
+        try autoreleasepool {
+            try Task.checkCancellation()
+            let ySrc = try context.makeSharedBuffer(from: frame.yPlane)
+            let uSrc = try context.makeSharedBuffer(from: frame.uPlane)
+            let vSrc = try context.makeSharedBuffer(from: frame.vPlane)
+            return try upscaleGPUPhaseCore(
+                ySrcBuf: ySrc,
+                yElemOffset: 0,
+                uSrcBuf: uSrc,
+                uElemOffset: 0,
+                vSrcBuf: vSrc,
+                vElemOffset: 0,
+                srcWidth: frame.width,
+                srcHeight: frame.height,
+                srcFormat: frame.format,
+                colorMetadata: frame.colorMetadata,
+                targetHeight: targetHeight,
+                priorRestored: nil
+            )
+        }
+    }
+
+    /// Runs the GPU phase of `ArtCNN_R8F64` upscaling directly from raw contiguous 8-bit `YUV420P8` (`Y || U || V`)
+    /// data without constructing intermediate per-plane `Data` slices.
+    public func upscaleGPUPhase(
+        rawYUV420P8 contiguousData: Data,
+        width: Int,
+        height: Int,
+        colorMetadata: ColorMetadata = .genshinDefault,
+        targetHeight: Int
+    ) throws -> ArtCNNGPUOutput {
+        try autoreleasepool {
+            try Task.checkCancellation()
+            let counts = try YUV420Frame.checkedPlaneByteCounts(width: width, height: height, format: .yuv420p8)
+            guard contiguousData.count == counts.totalBytes else {
+                throw CharlotteGPUError.invalidPlaneSize(
+                    plane: "YUV420",
+                    expected: counts.totalBytes,
+                    actual: contiguousData.count
+                )
+            }
+            let rawBuf = try context.makeSharedBuffer(from: contiguousData)
+            return try upscaleGPUPhaseCore(
+                ySrcBuf: rawBuf,
+                yElemOffset: 0,
+                uSrcBuf: rawBuf,
+                uElemOffset: counts.yBytes,
+                vSrcBuf: rawBuf,
+                vElemOffset: counts.yBytes + counts.uvBytes,
+                srcWidth: width,
+                srcHeight: height,
+                srcFormat: .yuv420p8,
+                colorMetadata: colorMetadata,
+                targetHeight: targetHeight,
+                priorRestored: nil
+            )
+        }
+    }
+
+    /// Runs CPU serpentine Floyd-Steinberg error-diffusion dithering directly from ``ArtCNNGPUOutput/lumaFP32Buf``
+    /// into a single pre-allocated contiguous `YUV420P10` (`Y || U || V`) `Data` buffer while overlapping with
+    /// asynchronous GPU chroma scaling.
+    public func finishDitherToContiguousYUV420P10(_ gpuOutput: ArtCNNGPUOutput) throws -> Data {
+        try autoreleasepool {
+            try Task.checkCancellation()
+            let yBytes = gpuOutput.lumaByteCount
+            let uvBytes = gpuOutput.chromaByteCount
+            var contiguous = Data(count: yBytes + 2 * uvBytes)
+
+            let lumaPtr = gpuOutput.lumaFP32Buf.contents().assumingMemoryBound(to: Float.self)
+            contiguous.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                Self.floydSteinbergDitherTo10Bit(
+                    luma: lumaPtr,
+                    width: gpuOutput.width,
+                    height: gpuOutput.height,
+                    range: gpuOutput.colorMetadata.range,
+                    destinationBytes: base
+                )
+            }
+
+            try gpuOutput.waitForChroma()
+            try Task.checkCancellation()
+
+            contiguous.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                memcpy(base.advanced(by: yBytes), gpuOutput.u10Buf.contents(), uvBytes)
+                memcpy(base.advanced(by: yBytes + uvBytes), gpuOutput.v10Buf.contents(), uvBytes)
+            }
+            return contiguous
+        }
+    }
+
+    /// Runs CPU serpentine Floyd-Steinberg error-diffusion dithering directly from ``ArtCNNGPUOutput/lumaFP32Buf``
+    /// and returns a standalone 10-bit ``YUV420Frame``, overlapping CPU luma dithering with async GPU chroma scaling.
+    public func finishDitherToFrame(_ gpuOutput: ArtCNNGPUOutput) throws -> YUV420Frame {
+        try autoreleasepool {
+            try Task.checkCancellation()
+            let yBytes = gpuOutput.lumaByteCount
+            let uvBytes = gpuOutput.chromaByteCount
+            var yPlane = Data(count: yBytes)
+
+            let lumaPtr = gpuOutput.lumaFP32Buf.contents().assumingMemoryBound(to: Float.self)
+            yPlane.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                Self.floydSteinbergDitherTo10Bit(
+                    luma: lumaPtr,
+                    width: gpuOutput.width,
+                    height: gpuOutput.height,
+                    range: gpuOutput.colorMetadata.range,
+                    destinationBytes: base
+                )
+            }
+
+            try gpuOutput.waitForChroma()
+            try Task.checkCancellation()
+
+            let uPlane = Data(bytes: gpuOutput.u10Buf.contents(), count: uvBytes)
+            let vPlane = Data(bytes: gpuOutput.v10Buf.contents(), count: uvBytes)
+            return try YUV420Frame(
+                width: gpuOutput.width,
+                height: gpuOutput.height,
+                format: .yuv420p10,
+                colorMetadata: gpuOutput.colorMetadata,
+                yPlane: yPlane,
+                uPlane: uPlane,
+                vPlane: vPlane
+            )
         }
     }
 
     /// Upscales a ``YUV420Frame`` to `targetHeight`, matching `vs/upscale.py` verbatim:
     ///
     /// 1. Computes `targetWidth = frame.width * targetHeight / frame.height`.
-    /// 2. Normalizes luma (`YUV420P8`, `YUV420P10`, or `YUV420P16`) in limited/full range to FP32 `[0, 1]`.
+    /// 2. Normalizes luma (`YUV420P8`, `YUV420P10`, or `YUV420P16`) in limited/full range directly on GPU.
     /// 3. Runs `ArtCNN_R8F64` 2× luma super-resolution (full-frame or 2×2 `32px`-overlap tiled).
     /// 4. Resizes 2× luma to `(targetWidth, targetHeight)` via Metal Lanczos-3 and applies Floyd-Steinberg
     ///    error-diffusion dithering to 10-bit `GRAY10` limited range.
     /// 5. Scales `U` and `V` chroma planes via Metal Lanczos-3 (MPEG-2 left horizontal siting) to `YUV420P10`.
     public func upscale(frame: YUV420Frame, targetHeight: Int) async throws -> YUV420Frame {
         try autoreleasepool {
-            try upscaleSync(frame: frame, targetHeight: targetHeight)
+            let gpuOutput = try upscaleGPUPhase(frame: frame, targetHeight: targetHeight)
+            return try finishDitherToFrame(gpuOutput)
         }
     }
 
-    private func upscaleSync(frame: YUV420Frame, targetHeight: Int) throws -> YUV420Frame {
+    // MARK: - Zero-Copy GPU Execution, 2x2 Tiling & Async Chroma Scaling
+
+    private enum LumaInputSource {
+        case integerPlane(buffer: any MTLBuffer, elemOffset: Int, format: YUVPixelFormat, range: ColorRange)
+        case rawFP32Buffer(any MTLBuffer)
+    }
+
+    private struct ChromaSubmissionPlan {
+        let uSrcBuf: any MTLBuffer
+        let uElemOffset: Int
+        let vSrcBuf: any MTLBuffer
+        let vElemOffset: Int
+        let format: YUVPixelFormat
+        let range: ColorRange
+        let srcChromaW: Int
+        let srcChromaH: Int
+        let dstChromaW: Int
+        let dstChromaH: Int
+    }
+
+    private struct ChromaSubmittedState {
+        let u10Buf: any MTLBuffer
+        let v10Buf: any MTLBuffer
+        let commandBuffer: any MTLCommandBuffer
+    }
+
+    private func upscaleGPUPhaseCore(
+        ySrcBuf: any MTLBuffer,
+        yElemOffset: Int,
+        uSrcBuf: any MTLBuffer,
+        uElemOffset: Int,
+        vSrcBuf: any MTLBuffer,
+        vElemOffset: Int,
+        srcWidth: Int,
+        srcHeight: Int,
+        srcFormat: YUVPixelFormat,
+        colorMetadata: ColorMetadata,
+        targetHeight: Int,
+        priorRestored: RestoredGPUBuffers?
+    ) throws -> ArtCNNGPUOutput {
         try Task.checkCancellation()
         guard targetHeight > 0 else {
             throw CharlotteGPUError.invalidTargetHeight(targetHeight)
         }
-        let (scaledNumerator, numOverflow) = frame.width.multipliedReportingOverflow(by: targetHeight)
+        let (scaledNumerator, numOverflow) = srcWidth.multipliedReportingOverflow(by: targetHeight)
         guard !numOverflow else {
             throw CharlotteGPUError.invalidTargetHeight(targetHeight)
         }
-        let targetWidth = scaledNumerator / frame.height
+        let targetWidth = scaledNumerator / srcHeight
         guard targetWidth > 0 else {
             throw CharlotteGPUError.invalidTargetHeight(targetHeight)
         }
 
-        // 1. Convert input luma plane to normalized FP32 [0, 1] on GPU.
-        let lumaFP32 = try normalizeInputLuma(frame: frame)
-        try Task.checkCancellation()
-
-        // 2. Run 2x ArtCNN super-resolution on luma -> (2*W x 2*H) FP32.
-        let doubledW = frame.width * 2
-        let doubledH = frame.height * 2
-        let doubledLuma: [Float]
-        switch resolvedTilingPlan(width: frame.width, height: frame.height) {
-        case .fullFrame:
-            doubledLuma = try runSingleTile(lumaFP32, width: frame.width, height: frame.height)
-        case let .tiled2x2(overlap):
-            doubledLuma = try runTiled2x2(lumaFP32, width: frame.width, height: frame.height, overlap: overlap)
-        }
-        try Task.checkCancellation()
-
-        // 3. Lanczos-3 resize luma (2*W x 2*H) -> (targetWidth x targetHeight) if dimensions differ.
-        let resizedLuma: [Float]
-        if doubledW == targetWidth && doubledH == targetHeight {
-            resizedLuma = doubledLuma
-        } else {
-            resizedLuma = try runLanczos3F32(
-                src: doubledLuma,
-                srcWidth: doubledW,
-                srcHeight: doubledH,
-                dstWidth: targetWidth,
-                dstHeight: targetHeight,
-                horizontalSitingOffset: 0.5,
-                verticalSitingOffset: 0.5
-            )
-        }
-        try Task.checkCancellation()
-
-        // 4. Floyd-Steinberg error-diffusion dither to 10-bit GRAY10 (limited or full range).
-        let yPlane10 = Self.floydSteinbergDitherTo10Bit(
-            luma: resizedLuma,
-            width: targetWidth,
-            height: targetHeight,
-            range: frame.colorMetadata.range
-        )
-        try Task.checkCancellation()
-
-        // 5. Lanczos-3 resize U and V chroma planes to target 4:2:0 10-bit dimensions.
+        let srcChromaW = (srcWidth + 1) / 2
+        let srcChromaH = (srcHeight + 1) / 2
         let dstChromaW = (targetWidth + 1) / 2
         let dstChromaH = (targetHeight + 1) / 2
-        let uPlane10 = try scaleChromaPlaneTo10Bit(
-            planeData: frame.uPlane,
-            format: frame.format,
-            range: frame.colorMetadata.range,
-            srcWidth: frame.chromaWidth,
-            srcHeight: frame.chromaHeight,
-            dstWidth: dstChromaW,
-            dstHeight: dstChromaH
-        )
-        try Task.checkCancellation()
-        let vPlane10 = try scaleChromaPlaneTo10Bit(
-            planeData: frame.vPlane,
-            format: frame.format,
-            range: frame.colorMetadata.range,
-            srcWidth: frame.chromaWidth,
-            srcHeight: frame.chromaHeight,
-            dstWidth: dstChromaW,
-            dstHeight: dstChromaH
+
+        let chromaPlan = ChromaSubmissionPlan(
+            uSrcBuf: uSrcBuf,
+            uElemOffset: uElemOffset,
+            vSrcBuf: vSrcBuf,
+            vElemOffset: vElemOffset,
+            format: srcFormat,
+            range: colorMetadata.range,
+            srcChromaW: srcChromaW,
+            srcChromaH: srcChromaH,
+            dstChromaW: dstChromaW,
+            dstChromaH: dstChromaH
         )
 
-        return try YUV420Frame(
-            width: targetWidth,
-            height: targetHeight,
-            format: .yuv420p10,
-            colorMetadata: frame.colorMetadata,
-            yPlane: yPlane10,
-            uPlane: uPlane10,
-            vPlane: vPlane10
-        )
-    }
-
-    // MARK: - MPSGraph Execution & 2x2 Tiling
-
-    private func runTiled2x2(
-        _ luma: [Float],
-        width: Int,
-        height: Int,
-        overlap: Int
-    ) throws -> [Float] {
-        let midX = width / 2
-        let midY = height / 2
-        let outW = width * 2
-        let outH = height * 2
-        var output = [Float](repeating: 0, count: outW * outH)
-
-        let regions: [(x0: Int, x1: Int, y0: Int, y1: Int)] = [
-            (0, midX, 0, midY),
-            (midX, width, 0, midY),
-            (0, midX, midY, height),
-            (midX, width, midY, height),
-        ]
-
-        for region in regions {
-            try Task.checkCancellation()
-            guard region.x1 > region.x0, region.y1 > region.y0 else { continue }
-
-            let srcX0 = max(0, region.x0 - overlap)
-            let srcX1 = min(width, region.x1 + overlap)
-            let srcY0 = max(0, region.y0 - overlap)
-            let srcY1 = min(height, region.y1 + overlap)
-
-            let tileW = srcX1 - srcX0
-            let tileH = srcY1 - srcY0
-
-            var tileInput = [Float](repeating: 0, count: tileW * tileH)
-            for ty in 0..<tileH {
-                let srcRowStart = (srcY0 + ty) * width + srcX0
-                let dstRowStart = ty * tileW
-                for tx in 0..<tileW {
-                    tileInput[dstRowStart + tx] = luma[srcRowStart + tx]
-                }
+        var chromaState: ChromaSubmittedState?
+        let lumaFP32Buf = try runArtCNNLumaPipeline(
+            inputSource: .integerPlane(
+                buffer: ySrcBuf,
+                elemOffset: yElemOffset,
+                format: srcFormat,
+                range: colorMetadata.range
+            ),
+            srcWidth: srcWidth,
+            srcHeight: srcHeight,
+            targetWidth: targetWidth,
+            targetHeight: targetHeight,
+            priorRestored: priorRestored,
+            chromaSubmission: {
+                let submitted = try self.submitChromaScaleTo10Bit(plan: chromaPlan)
+                chromaState = submitted
+                return submitted.commandBuffer
             }
+        )
 
-            let tileOutput = try runSingleTile(tileInput, width: tileW, height: tileH)
-            let tileOutW = tileW * 2
-
-            let validLocalX0 = (region.x0 - srcX0) * 2
-            let validLocalY0 = (region.y0 - srcY0) * 2
-            let validW = (region.x1 - region.x0) * 2
-            let validH = (region.y1 - region.y0) * 2
-            let dstBaseX = region.x0 * 2
-            let dstBaseY = region.y0 * 2
-
-            for dy in 0..<validH {
-                let srcOff = (validLocalY0 + dy) * tileOutW + validLocalX0
-                let dstOff = (dstBaseY + dy) * outW + dstBaseX
-                for dx in 0..<validW {
-                    output[dstOff + dx] = tileOutput[srcOff + dx]
-                }
-            }
+        guard let submittedChroma = chromaState else {
+            throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaScale", reason: "Chroma scaling was not submitted.")
         }
 
-        return output
+        return ArtCNNGPUOutput(
+            lumaFP32Buf: lumaFP32Buf,
+            u10Buf: submittedChroma.u10Buf,
+            v10Buf: submittedChroma.v10Buf,
+            width: targetWidth,
+            height: targetHeight,
+            chromaWidth: dstChromaW,
+            chromaHeight: dstChromaH,
+            colorMetadata: colorMetadata,
+            chromaCommandBuffer: submittedChroma.commandBuffer
+        )
     }
 
-    private func runSingleTile(_ luma: [Float], width: Int, height: Int) throws -> [Float] {
+    private func runArtCNNLumaPipeline(
+        inputSource: LumaInputSource,
+        srcWidth: Int,
+        srcHeight: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+        priorRestored: RestoredGPUBuffers?,
+        chromaSubmission: (() throws -> any MTLCommandBuffer)?
+    ) throws -> any MTLBuffer {
+        switch resolvedTilingPlan(width: srcWidth, height: srcHeight) {
+        case .fullFrame:
+            return try runFullFrameGPU(
+                inputSource: inputSource,
+                srcWidth: srcWidth,
+                srcHeight: srcHeight,
+                targetWidth: targetWidth,
+                targetHeight: targetHeight,
+                priorRestored: priorRestored,
+                chromaSubmission: chromaSubmission
+            )
+        case let .tiled2x2(overlap):
+            return try runTiled2x2GPU(
+                inputSource: inputSource,
+                srcWidth: srcWidth,
+                srcHeight: srcHeight,
+                targetWidth: targetWidth,
+                targetHeight: targetHeight,
+                overlap: overlap,
+                priorRestored: priorRestored,
+                chromaSubmission: chromaSubmission
+            )
+        }
+    }
+
+    private func encodePrepareLumaInput(
+        into enc: any MTLComputeCommandEncoder,
+        inputSource: LumaInputSource,
+        dstBuf: any MTLBuffer,
+        pixelCount: Int,
+        useFP16: Bool
+    ) throws {
+        switch inputSource {
+        case let .integerPlane(buffer, elemOffset, format, range):
+            let fnName: String
+            switch (format == .yuv420p8, useFP16) {
+            case (true, false): fnName = "normalize_u8_to_f32"
+            case (true, true): fnName = "normalize_u8_to_f16"
+            case (false, false): fnName = "normalize_u16_to_f32_scaled"
+            case (false, true): fnName = "normalize_u16_to_f16_scaled"
+            }
+            let pipe = try context.computePipeline(library: "Resampling", function: fnName)
+            let offset: Float
+            let scale: Float
+            switch range {
+            case .limited:
+                let lo = Float(format.limitedLumaMin)
+                let hi = Float(format.limitedLumaMax)
+                offset = lo
+                scale = 1.0 / (hi - lo)
+            case .full:
+                offset = 0.0
+                scale = 1.0 / Float(format.maxSampleValue)
+            }
+            var params = GPUContext.NormalizePlaneParamsMetal(
+                count: UInt32(pixelCount),
+                srcOffset: UInt32(elemOffset),
+                offset: offset,
+                scale: scale
+            )
+            enc.setComputePipelineState(pipe)
+            enc.setBuffer(buffer, offset: 0, index: 0)
+            enc.setBuffer(dstBuf, offset: 0, index: 1)
+            enc.setBytes(&params, length: MemoryLayout<GPUContext.NormalizePlaneParamsMetal>.size, index: 2)
+            GPUContext.dispatch1D(encoder: enc, pipeline: pipe, count: pixelCount)
+
+        case let .rawFP32Buffer(srcF32Buf):
+            if useFP16 {
+                let pipe = try context.computePipeline(library: "Resampling", function: "convert_f32_to_f16")
+                var countU = UInt32(pixelCount)
+                enc.setComputePipelineState(pipe)
+                enc.setBuffer(srcF32Buf, offset: 0, index: 0)
+                enc.setBuffer(dstBuf, offset: 0, index: 1)
+                enc.setBytes(&countU, length: 4, index: 2)
+                GPUContext.dispatch1D(encoder: enc, pipeline: pipe, count: pixelCount)
+            }
+        }
+    }
+
+    private func encodeLanczos3F32(
+        into enc: any MTLComputeCommandEncoder,
+        srcBuf: any MTLBuffer,
+        dstBuf: any MTLBuffer,
+        srcWidth: Int,
+        srcHeight: Int,
+        dstWidth: Int,
+        dstHeight: Int,
+        horizontalSitingOffset: Float,
+        verticalSitingOffset: Float
+    ) throws {
+        let tmpBuf = try context.makePrivateBuffer(length: dstWidth * srcHeight * 4)
+        let hPipe = try context.computePipeline(library: "Resampling", function: "lanczos3_f32_h")
+        let vPipe = try context.computePipeline(library: "Resampling", function: "lanczos3_f32_v")
+
+        var hParams = LanczosParamsMetal(
+            srcWidth: UInt32(srcWidth),
+            srcHeight: UInt32(srcHeight),
+            dstWidth: UInt32(dstWidth),
+            dstHeight: UInt32(srcHeight),
+            sitingOffset: horizontalSitingOffset
+        )
+        var vParams = LanczosParamsMetal(
+            srcWidth: UInt32(dstWidth),
+            srcHeight: UInt32(srcHeight),
+            dstWidth: UInt32(dstWidth),
+            dstHeight: UInt32(dstHeight),
+            sitingOffset: verticalSitingOffset
+        )
+
+        enc.setComputePipelineState(hPipe)
+        enc.setBuffer(srcBuf, offset: 0, index: 0)
+        enc.setBuffer(tmpBuf, offset: 0, index: 1)
+        enc.setBytes(&hParams, length: MemoryLayout<LanczosParamsMetal>.size, index: 2)
+        enc.dispatchThreads(
+            MTLSize(width: dstWidth, height: srcHeight, depth: 1),
+            threadsPerThreadgroup: GPUContext.threadgroupSize2D(for: hPipe, width: dstWidth, height: srcHeight)
+        )
+        enc.memoryBarrier(scope: .buffers)
+
+        enc.setComputePipelineState(vPipe)
+        enc.setBuffer(tmpBuf, offset: 0, index: 0)
+        enc.setBuffer(dstBuf, offset: 0, index: 1)
+        enc.setBytes(&vParams, length: MemoryLayout<LanczosParamsMetal>.size, index: 2)
+        enc.dispatchThreads(
+            MTLSize(width: dstWidth, height: dstHeight, depth: 1),
+            threadsPerThreadgroup: GPUContext.threadgroupSize2D(for: vPipe, width: dstWidth, height: dstHeight)
+        )
+    }
+
+    private func runFullFrameGPU(
+        inputSource: LumaInputSource,
+        srcWidth: Int,
+        srcHeight: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+        priorRestored: RestoredGPUBuffers?,
+        chromaSubmission: (() throws -> any MTLCommandBuffer)?
+    ) throws -> any MTLBuffer {
         try autoreleasepool {
             try Task.checkCancellation()
-            let executable = try compiledExecutable(width: width, height: height, precision: configuration.precision)
+            let executable = try compiledExecutable(
+                width: srcWidth,
+                height: srcHeight,
+                precision: configuration.precision
+            )
 
             let useFP16 = (configuration.precision == .fp16)
             let dataType: MPSDataType = useFP16 ? .float16 : .float32
-            let inShape: [NSNumber] = [1, NSNumber(value: height), NSNumber(value: width), 1]
-            let outW = width * 2
-            let outH = height * 2
-            let outShape: [NSNumber] = [1, NSNumber(value: outH), NSNumber(value: outW), 1]
+            let elemSize = useFP16 ? MemoryLayout<Float16>.size : MemoryLayout<Float>.size
+            let srcCount = srcWidth * srcHeight
+            let doubledW = srcWidth * 2
+            let doubledH = srcHeight * 2
+            let doubledCount = doubledW * doubledH
+            let needsLanczos = (doubledW != targetWidth || doubledH != targetHeight)
 
+            // Resolve or prepare MPSGraph input buffer directly on GPU (zero CPU float/f16 arrays).
             let inBuf: any MTLBuffer
-            if useFP16 {
-                let f16 = luma.map { Float16($0) }
-                let byteCount = f16.count * MemoryLayout<Float16>.size
-                inBuf = try context.makeSharedBuffer(length: byteCount)
-                f16.withUnsafeBytes { raw in
-                    if let base = raw.baseAddress {
-                        inBuf.contents().copyMemory(from: base, byteCount: byteCount)
-                    }
-                }
+            let needsPreEncode: Bool
+            if case let .rawFP32Buffer(rawF32) = inputSource, !useFP16 {
+                inBuf = rawF32
+                needsPreEncode = false
             } else {
-                let byteCount = luma.count * MemoryLayout<Float>.size
-                inBuf = try context.makeSharedBuffer(length: byteCount)
-                luma.withUnsafeBytes { raw in
-                    if let base = raw.baseAddress {
-                        inBuf.contents().copyMemory(from: base, byteCount: byteCount)
-                    }
-                }
+                inBuf = try context.makePrivateBuffer(length: srcCount * elemSize)
+                needsPreEncode = true
             }
 
-            let elemSize = useFP16 ? MemoryLayout<Float16>.size : MemoryLayout<Float>.size
-            let outCount = outW * outH
-            let outBuf = try context.makeSharedBuffer(length: outCount * elemSize)
+            let mpsOutIsFinalShared = (!useFP16 && !needsLanczos)
+            let mpsOutBuf: any MTLBuffer = mpsOutIsFinalShared
+                ? try context.makeSharedBuffer(length: doubledCount * elemSize)
+                : try context.makePrivateBuffer(length: doubledCount * elemSize)
 
+            let finalLumaFP32Buf: any MTLBuffer = mpsOutIsFinalShared
+                ? mpsOutBuf
+                : try context.makeSharedBuffer(length: targetWidth * targetHeight * MemoryLayout<Float>.size)
+
+            let inShape: [NSNumber] = [1, NSNumber(value: srcHeight), NSNumber(value: srcWidth), 1]
+            let outShape: [NSNumber] = [1, NSNumber(value: doubledH), NSNumber(value: doubledW), 1]
             let inTD = MPSGraphTensorData(inBuf, shape: inShape, dataType: dataType)
-            let outTD = MPSGraphTensorData(outBuf, shape: outShape, dataType: dataType)
+            let outTD = MPSGraphTensorData(mpsOutBuf, shape: outShape, dataType: dataType)
 
             let capturedError = OSAllocatedUnfairLock<String?>(initialState: nil)
             let execDesc = MPSGraphExecutableExecutionDescriptor()
@@ -480,43 +833,375 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
             }
 
             let mpsCommandBuffer = MPSCommandBuffer(from: context.commandQueue)
+            let initialRootCB = mpsCommandBuffer.rootCommandBuffer
+
+            // 1. Pre-ArtCNN GPU normalization (integer -> FP32/FP16, or FP32 -> FP16).
+            if needsPreEncode {
+                guard let preEnc = mpsCommandBuffer.makeComputeCommandEncoder() else {
+                    throw CharlotteGPUError.executionFailed(stage: "ArtCNN.normalize", reason: "No compute encoder.")
+                }
+                try encodePrepareLumaInput(
+                    into: preEnc,
+                    inputSource: inputSource,
+                    dstBuf: inBuf,
+                    pixelCount: srcCount,
+                    useFP16: useFP16
+                )
+                preEnc.endEncoding()
+            }
+
+            // 2. ArtCNN 2x super-resolution via compiled MPSGraphExecutable.
             _ = executable.encode(
                 to: mpsCommandBuffer,
                 inputs: [inTD],
                 results: [outTD],
                 executionDescriptor: execDesc
             )
+
+            // 3. Post-ArtCNN FP16->FP32 conversion and/or Lanczos-3 resize on GPU before readback.
+            if useFP16 || needsLanczos {
+                guard let postEnc = mpsCommandBuffer.makeComputeCommandEncoder() else {
+                    throw CharlotteGPUError.executionFailed(stage: "ArtCNN.post", reason: "No compute encoder.")
+                }
+                let doubledFP32Buf: any MTLBuffer
+                if useFP16 {
+                    let targetForConvert: any MTLBuffer = needsLanczos
+                        ? try context.makePrivateBuffer(length: doubledCount * 4)
+                        : finalLumaFP32Buf
+                    let convPipe = try context.computePipeline(library: "Resampling", function: "convert_f16_to_f32")
+                    var countU = UInt32(doubledCount)
+                    postEnc.setComputePipelineState(convPipe)
+                    postEnc.setBuffer(mpsOutBuf, offset: 0, index: 0)
+                    postEnc.setBuffer(targetForConvert, offset: 0, index: 1)
+                    postEnc.setBytes(&countU, length: 4, index: 2)
+                    GPUContext.dispatch1D(encoder: postEnc, pipeline: convPipe, count: doubledCount)
+                    if needsLanczos {
+                        postEnc.memoryBarrier(scope: .buffers)
+                    }
+                    doubledFP32Buf = targetForConvert
+                } else {
+                    doubledFP32Buf = mpsOutBuf
+                }
+
+                if needsLanczos {
+                    try encodeLanczos3F32(
+                        into: postEnc,
+                        srcBuf: doubledFP32Buf,
+                        dstBuf: finalLumaFP32Buf,
+                        srcWidth: doubledW,
+                        srcHeight: doubledH,
+                        dstWidth: targetWidth,
+                        dstHeight: targetHeight,
+                        horizontalSitingOffset: 0.5,
+                        verticalSitingOffset: 0.5
+                    )
+                }
+                postEnc.endEncoding()
+            }
+
+            // Commit luma pipeline, then immediately enqueue async chroma pipeline BEFORE waiting on luma
+            // so the GPU starts chroma immediately with zero idle bubble while CPU runs Floyd-Steinberg!
             mpsCommandBuffer.commit()
+
+            var submittedChromaCB: (any MTLCommandBuffer)?
+            do {
+                if let chromaSubmission {
+                    submittedChromaCB = try chromaSubmission()
+                }
+            } catch {
+                mpsCommandBuffer.waitUntilCompleted()
+                if initialRootCB !== mpsCommandBuffer.rootCommandBuffer {
+                    initialRootCB.waitUntilCompleted()
+                }
+                throw error
+            }
+
             mpsCommandBuffer.waitUntilCompleted()
 
-            if let errMsg = capturedError.withLock({ $0 }) {
-                throw CharlotteGPUError.executionFailed(stage: "ArtCNN.run", reason: errMsg)
+            do {
+                let finalRootCB = mpsCommandBuffer.rootCommandBuffer
+                if initialRootCB !== finalRootCB {
+                    initialRootCB.waitUntilCompleted()
+                    if let initError = initialRootCB.error {
+                        throw CharlotteGPUError.executionFailed(stage: "ArtCNN.run", reason: initError.localizedDescription)
+                    }
+                    if initialRootCB.status == .error {
+                        throw CharlotteGPUError.executionFailed(
+                            stage: "ArtCNN.run",
+                            reason: "Initial MPSCommandBuffer root finished with status .error."
+                        )
+                    }
+                }
+                if let errMsg = capturedError.withLock({ $0 }) {
+                    throw CharlotteGPUError.executionFailed(stage: "ArtCNN.run", reason: errMsg)
+                }
+                if let cbError = finalRootCB.error {
+                    throw CharlotteGPUError.executionFailed(stage: "ArtCNN.run", reason: cbError.localizedDescription)
+                }
+                if finalRootCB.status == .error {
+                    throw CharlotteGPUError.executionFailed(
+                        stage: "ArtCNN.run",
+                        reason: "MPSCommandBuffer finished with status .error."
+                    )
+                }
+                if let priorRestored {
+                    try priorRestored.waitUntilCompleted()
+                }
+                try Task.checkCancellation()
+            } catch {
+                submittedChromaCB?.waitUntilCompleted()
+                throw error
             }
-            if let cbError = mpsCommandBuffer.rootCommandBuffer.error {
-                throw CharlotteGPUError.executionFailed(stage: "ArtCNN.run", reason: cbError.localizedDescription)
-            }
-            if mpsCommandBuffer.rootCommandBuffer.status == .error {
-                throw CharlotteGPUError.executionFailed(
-                    stage: "ArtCNN.run",
-                    reason: "MPSCommandBuffer finished with status .error."
-                )
-            }
-            try Task.checkCancellation()
 
-            var outFP32 = [Float](repeating: 0, count: outCount)
-            if useFP16 {
-                let ptr = outBuf.contents().assumingMemoryBound(to: Float16.self)
-                for i in 0..<outCount {
-                    outFP32[i] = Float(ptr[i])
+            return finalLumaFP32Buf
+        }
+    }
+
+    private func runTiled2x2GPU(
+        inputSource: LumaInputSource,
+        srcWidth: Int,
+        srcHeight: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+        overlap: Int,
+        priorRestored: RestoredGPUBuffers?,
+        chromaSubmission: (() throws -> any MTLCommandBuffer)?
+    ) throws -> any MTLBuffer {
+        try Task.checkCancellation()
+        let useFP16 = (configuration.precision == .fp16)
+        let dataType: MPSDataType = useFP16 ? .float16 : .float32
+        let elemSize = useFP16 ? MemoryLayout<Float16>.size : MemoryLayout<Float>.size
+        let srcCount = srcWidth * srcHeight
+        let doubledW = srcWidth * 2
+        let doubledH = srcHeight * 2
+        let needsLanczos = (doubledW != targetWidth || doubledH != targetHeight)
+
+        let inFullBuf: any MTLBuffer
+        let needsPreNormalize: Bool
+        if case let .rawFP32Buffer(rawF32) = inputSource, !useFP16 {
+            inFullBuf = rawF32
+            needsPreNormalize = false
+        } else {
+            inFullBuf = try context.makePrivateBuffer(length: srcCount * elemSize)
+            needsPreNormalize = true
+        }
+
+        let doubledFP32Buf: any MTLBuffer = needsLanczos
+            ? try context.makePrivateBuffer(length: doubledW * doubledH * 4)
+            : try context.makeSharedBuffer(length: doubledW * doubledH * 4)
+        let finalLumaFP32Buf: any MTLBuffer = needsLanczos
+            ? try context.makeSharedBuffer(length: targetWidth * targetHeight * 4)
+            : doubledFP32Buf
+
+        let extractPipe = try context.computePipeline(
+            library: "Resampling",
+            function: useFP16 ? "copy_tile_f16" : "copy_tile_f32"
+        )
+        let stitchPipe = try context.computePipeline(
+            library: "Resampling",
+            function: useFP16 ? "stitch_tile_f16_to_f32" : "copy_tile_f32"
+        )
+
+        let midX = srcWidth / 2
+        let midY = srcHeight / 2
+        let candidateRegions: [(x0: Int, x1: Int, y0: Int, y1: Int)] = [
+            (0, midX, 0, midY),
+            (midX, srcWidth, 0, midY),
+            (0, midX, midY, srcHeight),
+            (midX, srcWidth, midY, srcHeight),
+        ]
+        let regions = candidateRegions.filter { $0.x1 > $0.x0 && $0.y1 > $0.y0 }
+        guard !regions.isEmpty else {
+            throw CharlotteGPUError.invalidFrameDimensions(
+                width: srcWidth,
+                height: srcHeight,
+                reason: "ArtCNN 2x2 tiling produced zero non-empty tiles."
+            )
+        }
+
+        // Execute one tile per MPSCommandBuffer so peak activation memory stays bounded to a single tile
+        // on 8-16 GiB unified-memory Macs while eliminating all CPU tile extraction/stitching loops.
+        for (tileIndex, region) in regions.enumerated() {
+            let isFirstTile = (tileIndex == 0)
+            let isLastTile = (tileIndex == regions.count - 1)
+
+            try autoreleasepool {
+                try Task.checkCancellation()
+                let srcX0 = max(0, region.x0 - overlap)
+                let srcX1 = min(srcWidth, region.x1 + overlap)
+                let srcY0 = max(0, region.y0 - overlap)
+                let srcY1 = min(srcHeight, region.y1 + overlap)
+                let tileW = srcX1 - srcX0
+                let tileH = srcY1 - srcY0
+                let tileOutW = tileW * 2
+                let tileOutH = tileH * 2
+
+                let executable = try compiledExecutable(width: tileW, height: tileH, precision: configuration.precision)
+                let tileInBuf = try context.makePrivateBuffer(length: tileW * tileH * elemSize)
+                let tileOutBuf = try context.makePrivateBuffer(length: tileOutW * tileOutH * elemSize)
+
+                let inTD = MPSGraphTensorData(
+                    tileInBuf,
+                    shape: [1, NSNumber(value: tileH), NSNumber(value: tileW), 1],
+                    dataType: dataType
+                )
+                let outTD = MPSGraphTensorData(
+                    tileOutBuf,
+                    shape: [1, NSNumber(value: tileOutH), NSNumber(value: tileOutW), 1],
+                    dataType: dataType
+                )
+
+                let capturedError = OSAllocatedUnfairLock<String?>(initialState: nil)
+                let execDesc = MPSGraphExecutableExecutionDescriptor()
+                execDesc.completionHandler = { _, error in
+                    if let error {
+                        capturedError.withLock { $0 = error.localizedDescription }
+                    }
                 }
-            } else {
-                let ptr = outBuf.contents().assumingMemoryBound(to: Float.self)
-                outFP32.withUnsafeMutableBufferPointer { dst in
-                    dst.baseAddress?.update(from: ptr, count: outCount)
+
+                let mpsCommandBuffer = MPSCommandBuffer(from: context.commandQueue)
+                let initialRootCB = mpsCommandBuffer.rootCommandBuffer
+
+                guard let preEnc = mpsCommandBuffer.makeComputeCommandEncoder() else {
+                    throw CharlotteGPUError.executionFailed(stage: "ArtCNN.tileExtract", reason: "No compute encoder.")
+                }
+                if isFirstTile && needsPreNormalize {
+                    try encodePrepareLumaInput(
+                        into: preEnc,
+                        inputSource: inputSource,
+                        dstBuf: inFullBuf,
+                        pixelCount: srcCount,
+                        useFP16: useFP16
+                    )
+                    preEnc.memoryBarrier(scope: .buffers)
+                }
+                var extractParams = TileCopyParamsMetal(
+                    srcWidth: UInt32(srcWidth),
+                    dstWidth: UInt32(tileW),
+                    srcX0: UInt32(srcX0),
+                    srcY0: UInt32(srcY0),
+                    dstX0: 0,
+                    dstY0: 0,
+                    copyWidth: UInt32(tileW),
+                    copyHeight: UInt32(tileH)
+                )
+                preEnc.setComputePipelineState(extractPipe)
+                preEnc.setBuffer(inFullBuf, offset: 0, index: 0)
+                preEnc.setBuffer(tileInBuf, offset: 0, index: 1)
+                preEnc.setBytes(&extractParams, length: MemoryLayout<TileCopyParamsMetal>.size, index: 2)
+                preEnc.dispatchThreads(
+                    MTLSize(width: tileW, height: tileH, depth: 1),
+                    threadsPerThreadgroup: GPUContext.threadgroupSize2D(for: extractPipe, width: tileW, height: tileH)
+                )
+                preEnc.endEncoding()
+
+                _ = executable.encode(
+                    to: mpsCommandBuffer,
+                    inputs: [inTD],
+                    results: [outTD],
+                    executionDescriptor: execDesc
+                )
+
+                guard let postEnc = mpsCommandBuffer.makeComputeCommandEncoder() else {
+                    throw CharlotteGPUError.executionFailed(stage: "ArtCNN.tileStitch", reason: "No compute encoder.")
+                }
+                let validLocalX0 = (region.x0 - srcX0) * 2
+                let validLocalY0 = (region.y0 - srcY0) * 2
+                let validW = (region.x1 - region.x0) * 2
+                let validH = (region.y1 - region.y0) * 2
+                let dstBaseX = region.x0 * 2
+                let dstBaseY = region.y0 * 2
+
+                var stitchParams = TileCopyParamsMetal(
+                    srcWidth: UInt32(tileOutW),
+                    dstWidth: UInt32(doubledW),
+                    srcX0: UInt32(validLocalX0),
+                    srcY0: UInt32(validLocalY0),
+                    dstX0: UInt32(dstBaseX),
+                    dstY0: UInt32(dstBaseY),
+                    copyWidth: UInt32(validW),
+                    copyHeight: UInt32(validH)
+                )
+                postEnc.setComputePipelineState(stitchPipe)
+                postEnc.setBuffer(tileOutBuf, offset: 0, index: 0)
+                postEnc.setBuffer(doubledFP32Buf, offset: 0, index: 1)
+                postEnc.setBytes(&stitchParams, length: MemoryLayout<TileCopyParamsMetal>.size, index: 2)
+                postEnc.dispatchThreads(
+                    MTLSize(width: validW, height: validH, depth: 1),
+                    threadsPerThreadgroup: GPUContext.threadgroupSize2D(for: stitchPipe, width: validW, height: validH)
+                )
+
+                if isLastTile && needsLanczos {
+                    postEnc.memoryBarrier(scope: .buffers)
+                    try encodeLanczos3F32(
+                        into: postEnc,
+                        srcBuf: doubledFP32Buf,
+                        dstBuf: finalLumaFP32Buf,
+                        srcWidth: doubledW,
+                        srcHeight: doubledH,
+                        dstWidth: targetWidth,
+                        dstHeight: targetHeight,
+                        horizontalSitingOffset: 0.5,
+                        verticalSitingOffset: 0.5
+                    )
+                }
+                postEnc.endEncoding()
+
+                mpsCommandBuffer.commit()
+
+                var submittedChromaCB: (any MTLCommandBuffer)?
+                if isLastTile, let chromaSubmission {
+                    do {
+                        submittedChromaCB = try chromaSubmission()
+                    } catch {
+                        mpsCommandBuffer.waitUntilCompleted()
+                        if initialRootCB !== mpsCommandBuffer.rootCommandBuffer {
+                            initialRootCB.waitUntilCompleted()
+                        }
+                        throw error
+                    }
+                }
+
+                mpsCommandBuffer.waitUntilCompleted()
+
+                do {
+                    let finalRootCB = mpsCommandBuffer.rootCommandBuffer
+                    if initialRootCB !== finalRootCB {
+                        initialRootCB.waitUntilCompleted()
+                        if let initError = initialRootCB.error {
+                            throw CharlotteGPUError.executionFailed(stage: "ArtCNN.run", reason: initError.localizedDescription)
+                        }
+                        if initialRootCB.status == .error {
+                            throw CharlotteGPUError.executionFailed(
+                                stage: "ArtCNN.run",
+                                reason: "Initial MPSCommandBuffer root finished with status .error."
+                            )
+                        }
+                    }
+                    if let errMsg = capturedError.withLock({ $0 }) {
+                        throw CharlotteGPUError.executionFailed(stage: "ArtCNN.run", reason: errMsg)
+                    }
+                    if let cbError = finalRootCB.error {
+                        throw CharlotteGPUError.executionFailed(stage: "ArtCNN.run", reason: cbError.localizedDescription)
+                    }
+                    if finalRootCB.status == .error {
+                        throw CharlotteGPUError.executionFailed(
+                            stage: "ArtCNN.run",
+                            reason: "MPSCommandBuffer finished with status .error."
+                        )
+                    }
+                    if isFirstTile, let priorRestored {
+                        try priorRestored.waitUntilCompleted()
+                    }
+                    try Task.checkCancellation()
+                } catch {
+                    submittedChromaCB?.waitUntilCompleted()
+                    throw error
                 }
             }
-            return outFP32
         }
+
+        return finalLumaFP32Buf
     }
 
     private func compiledExecutable(
@@ -650,165 +1335,23 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         return executable
     }
 
-    // MARK: - Luma Normalization, Lanczos-3 Resampling & Floyd-Steinberg Dithering
+    // MARK: - Single-Command-Buffer Chroma Scaling & Fast UnsafePointer Floyd-Steinberg Dithering
 
-    private func normalizeInputLuma(frame: YUV420Frame) throws -> [Float] {
-        let count = frame.width * frame.height
-        let srcBuf = try context.makeSharedBuffer(from: frame.yPlane)
-        let dstBuf = try context.makeSharedBuffer(length: count * 4)
+    /// Encodes BOTH `U` and `V` chroma normalize + optional MPEG-2 left-sited Lanczos-3 + 10-bit quantization
+    /// into ONE single asynchronously committed `MTLCommandBuffer` so chroma scaling overlaps with CPU dithering.
+    private func submitChromaScaleTo10Bit(plan: ChromaSubmissionPlan) throws -> ChromaSubmittedState {
+        let srcCount = plan.srcChromaW * plan.srcChromaH
+        let dstCount = plan.dstChromaW * plan.dstChromaH
+        let needsScale = (plan.srcChromaW != plan.dstChromaW || plan.srcChromaH != plan.dstChromaH)
 
-        let pipe = try context.computePipeline(
-            library: "Resampling",
-            function: frame.format == .yuv420p8 ? "normalize_u8_to_f32" : "normalize_u16_to_f32_scaled"
-        )
-
-        let offset: Float
-        let scale: Float
-        switch frame.colorMetadata.range {
-        case .limited:
-            let lo = Float(frame.format.limitedLumaMin)
-            let hi = Float(frame.format.limitedLumaMax)
-            offset = lo
-            scale = 1.0 / (hi - lo)
-        case .full:
-            offset = 0.0
-            scale = 1.0 / Float(frame.format.maxSampleValue)
-        }
-
-        var params = NormalizePlaneParamsMetal(count: UInt32(count), offset: offset, scale: scale)
-        try context.runCommandBuffer(stage: "ArtCNN.normalizeLuma") { cmdBuf in
-            guard let enc = cmdBuf.makeComputeCommandEncoder() else {
-                throw CharlotteGPUError.executionFailed(stage: "ArtCNN", reason: "No compute encoder.")
-            }
-            enc.setComputePipelineState(pipe)
-            enc.setBuffer(srcBuf, offset: 0, index: 0)
-            enc.setBuffer(dstBuf, offset: 0, index: 1)
-            enc.setBytes(&params, length: MemoryLayout<NormalizePlaneParamsMetal>.size, index: 2)
-            let tgW = min(pipe.maxTotalThreadsPerThreadgroup, max(1, count))
-            enc.dispatchThreads(
-                MTLSize(width: count, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: tgW, height: 1, depth: 1)
-            )
-            enc.endEncoding()
-        }
-
-        var out = [Float](repeating: 0, count: count)
-        let ptr = dstBuf.contents().assumingMemoryBound(to: Float.self)
-        out.withUnsafeMutableBufferPointer { dst in
-            dst.baseAddress?.update(from: ptr, count: count)
-        }
-        return out
-    }
-
-    private func runLanczos3F32(
-        src: [Float],
-        srcWidth: Int,
-        srcHeight: Int,
-        dstWidth: Int,
-        dstHeight: Int,
-        horizontalSitingOffset: Float,
-        verticalSitingOffset: Float
-    ) throws -> [Float] {
-        let srcBuf = try context.makeSharedBuffer(length: src.count * 4)
-        src.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                srcBuf.contents().copyMemory(from: base, byteCount: src.count * 4)
-            }
-        }
-        let outBuf = try runLanczos3Buffer(
-            srcBuf: srcBuf,
-            srcWidth: srcWidth,
-            srcHeight: srcHeight,
-            dstWidth: dstWidth,
-            dstHeight: dstHeight,
-            horizontalSitingOffset: horizontalSitingOffset,
-            verticalSitingOffset: verticalSitingOffset
-        )
-        let dstCount = dstWidth * dstHeight
-        var out = [Float](repeating: 0, count: dstCount)
-        let ptr = outBuf.contents().assumingMemoryBound(to: Float.self)
-        out.withUnsafeMutableBufferPointer { dst in
-            dst.baseAddress?.update(from: ptr, count: dstCount)
-        }
-        return out
-    }
-
-    private func runLanczos3Buffer(
-        srcBuf: any MTLBuffer,
-        srcWidth: Int,
-        srcHeight: Int,
-        dstWidth: Int,
-        dstHeight: Int,
-        horizontalSitingOffset: Float,
-        verticalSitingOffset: Float
-    ) throws -> any MTLBuffer {
-        let tmpBuf = try context.makeSharedBuffer(length: dstWidth * srcHeight * 4)
-        let dstBuf = try context.makeSharedBuffer(length: dstWidth * dstHeight * 4)
-
-        let hPipe = try context.computePipeline(library: "Resampling", function: "lanczos3_f32_h")
-        let vPipe = try context.computePipeline(library: "Resampling", function: "lanczos3_f32_v")
-
-        var hParams = LanczosParamsMetal(
-            srcWidth: UInt32(srcWidth),
-            srcHeight: UInt32(srcHeight),
-            dstWidth: UInt32(dstWidth),
-            dstHeight: UInt32(srcHeight),
-            sitingOffset: horizontalSitingOffset
-        )
-        var vParams = LanczosParamsMetal(
-            srcWidth: UInt32(dstWidth),
-            srcHeight: UInt32(srcHeight),
-            dstWidth: UInt32(dstWidth),
-            dstHeight: UInt32(dstHeight),
-            sitingOffset: verticalSitingOffset
-        )
-
-        try context.runCommandBuffer(stage: "ArtCNN.lanczos3") { cmdBuf in
-            guard let enc = cmdBuf.makeComputeCommandEncoder() else {
-                throw CharlotteGPUError.executionFailed(stage: "ArtCNN", reason: "No compute encoder.")
-            }
-
-            enc.setComputePipelineState(hPipe)
-            enc.setBuffer(srcBuf, offset: 0, index: 0)
-            enc.setBuffer(tmpBuf, offset: 0, index: 1)
-            enc.setBytes(&hParams, length: MemoryLayout<LanczosParamsMetal>.size, index: 2)
-            enc.dispatchThreads(
-                MTLSize(width: dstWidth, height: srcHeight, depth: 1),
-                threadsPerThreadgroup: GPUContext.threadgroupSize2D(for: hPipe, width: dstWidth, height: srcHeight)
-            )
-            enc.memoryBarrier(scope: .buffers)
-
-            enc.setComputePipelineState(vPipe)
-            enc.setBuffer(tmpBuf, offset: 0, index: 0)
-            enc.setBuffer(dstBuf, offset: 0, index: 1)
-            enc.setBytes(&vParams, length: MemoryLayout<LanczosParamsMetal>.size, index: 2)
-            enc.dispatchThreads(
-                MTLSize(width: dstWidth, height: dstHeight, depth: 1),
-                threadsPerThreadgroup: GPUContext.threadgroupSize2D(for: vPipe, width: dstWidth, height: dstHeight)
-            )
-            enc.endEncoding()
-        }
-
-        return dstBuf
-    }
-
-    private func scaleChromaPlaneTo10Bit(
-        planeData: Data,
-        format: YUVPixelFormat,
-        range: ColorRange,
-        srcWidth: Int,
-        srcHeight: Int,
-        dstWidth: Int,
-        dstHeight: Int
-    ) throws -> Data {
-        let srcCount = srcWidth * srcHeight
-        let dstCount = dstWidth * dstHeight
-        let srcBuf = try context.makeSharedBuffer(from: planeData)
-        let srcF32 = try context.makeSharedBuffer(length: srcCount * 4)
+        let uF32 = try context.makePrivateBuffer(length: srcCount * 4)
+        let vF32 = try context.makePrivateBuffer(length: srcCount * 4)
+        let u10Out = try context.makeSharedBuffer(length: dstCount * 2)
+        let v10Out = try context.makeSharedBuffer(length: dstCount * 2)
 
         let normPipe = try context.computePipeline(
             library: "Resampling",
-            function: format == .yuv420p8 ? "normalize_u8_to_f32" : "normalize_u16_to_f32_scaled"
+            function: plan.format == .yuv420p8 ? "normalize_u8_to_f32" : "normalize_u16_to_f32_scaled"
         )
         let quantPipe = try context.computePipeline(library: "Resampling", function: "quantize_f32_to_u10_round")
 
@@ -816,7 +1359,7 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         // (`128 -> 512`, `32768 -> 512`) via `(src - offset) * scale` so neutral gray never shifts.
         let offsetTo10: Float
         let scaleTo10: Float
-        switch (format, range) {
+        switch (plan.format, plan.range) {
         case (.yuv420p8, .limited):
             offsetTo10 = 0.0
             scaleTo10 = 4.0
@@ -834,63 +1377,280 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
             offsetTo10 = 32768.0 - 512.0 / scaleTo10
         }
 
-        var normP = NormalizePlaneParamsMetal(count: UInt32(srcCount), offset: offsetTo10, scale: scaleTo10)
-        try context.runCommandBuffer(stage: "ArtCNN.chromaNormalize") { cmdBuf in
-            guard let enc = cmdBuf.makeComputeCommandEncoder() else {
-                throw CharlotteGPUError.executionFailed(stage: "ArtCNN", reason: "No compute encoder.")
-            }
-            enc.setComputePipelineState(normPipe)
-            enc.setBuffer(srcBuf, offset: 0, index: 0)
-            enc.setBuffer(srcF32, offset: 0, index: 1)
-            enc.setBytes(&normP, length: MemoryLayout<NormalizePlaneParamsMetal>.size, index: 2)
-            let tgW = min(normPipe.maxTotalThreadsPerThreadgroup, max(1, srcCount))
-            enc.dispatchThreads(
-                MTLSize(width: srcCount, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: tgW, height: 1, depth: 1)
-            )
-            enc.endEncoding()
+        guard let cmdBuf = context.commandQueue.makeCommandBuffer() else {
+            throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaScale", reason: "Failed to create MTLCommandBuffer.")
+        }
+        guard let enc = cmdBuf.makeComputeCommandEncoder() else {
+            throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaScale", reason: "No compute encoder.")
         }
 
-        let scaledF32: any MTLBuffer
-        if srcWidth == dstWidth && srcHeight == dstHeight {
-            scaledF32 = srcF32
+        // 1. Normalize U and V concurrently.
+        var uNormP = GPUContext.NormalizePlaneParamsMetal(
+            count: UInt32(srcCount),
+            srcOffset: UInt32(plan.uElemOffset),
+            offset: offsetTo10,
+            scale: scaleTo10
+        )
+        var vNormP = GPUContext.NormalizePlaneParamsMetal(
+            count: UInt32(srcCount),
+            srcOffset: UInt32(plan.vElemOffset),
+            offset: offsetTo10,
+            scale: scaleTo10
+        )
+        enc.setComputePipelineState(normPipe)
+        enc.setBuffer(plan.uSrcBuf, offset: 0, index: 0)
+        enc.setBuffer(uF32, offset: 0, index: 1)
+        enc.setBytes(&uNormP, length: MemoryLayout<GPUContext.NormalizePlaneParamsMetal>.size, index: 2)
+        GPUContext.dispatch1D(encoder: enc, pipeline: normPipe, count: srcCount)
+
+        enc.setBuffer(plan.vSrcBuf, offset: 0, index: 0)
+        enc.setBuffer(vF32, offset: 0, index: 1)
+        enc.setBytes(&vNormP, length: MemoryLayout<GPUContext.NormalizePlaneParamsMetal>.size, index: 2)
+        GPUContext.dispatch1D(encoder: enc, pipeline: normPipe, count: srcCount)
+        enc.memoryBarrier(scope: .buffers)
+
+        // 2. Optional MPEG-2 left-sited Lanczos-3 on both U and V in parallel.
+        let uScaled: any MTLBuffer
+        let vScaled: any MTLBuffer
+        if needsScale {
+            let uTmp = try context.makePrivateBuffer(length: plan.dstChromaW * plan.srcChromaH * 4)
+            let vTmp = try context.makePrivateBuffer(length: plan.dstChromaW * plan.srcChromaH * 4)
+            uScaled = try context.makePrivateBuffer(length: dstCount * 4)
+            vScaled = try context.makePrivateBuffer(length: dstCount * 4)
+
+            let hPipe = try context.computePipeline(library: "Resampling", function: "lanczos3_f32_h")
+            let vPipe = try context.computePipeline(library: "Resampling", function: "lanczos3_f32_v")
+
+            var hParams = LanczosParamsMetal(
+                srcWidth: UInt32(plan.srcChromaW),
+                srcHeight: UInt32(plan.srcChromaH),
+                dstWidth: UInt32(plan.dstChromaW),
+                dstHeight: UInt32(plan.srcChromaH),
+                sitingOffset: 0.25
+            )
+            var vParams = LanczosParamsMetal(
+                srcWidth: UInt32(plan.dstChromaW),
+                srcHeight: UInt32(plan.srcChromaH),
+                dstWidth: UInt32(plan.dstChromaW),
+                dstHeight: UInt32(plan.dstChromaH),
+                sitingOffset: 0.5
+            )
+
+            let hGrid = MTLSize(width: plan.dstChromaW, height: plan.srcChromaH, depth: 1)
+            let hTG = GPUContext.threadgroupSize2D(for: hPipe, width: plan.dstChromaW, height: plan.srcChromaH)
+            enc.setComputePipelineState(hPipe)
+            enc.setBytes(&hParams, length: MemoryLayout<LanczosParamsMetal>.size, index: 2)
+            enc.setBuffer(uF32, offset: 0, index: 0)
+            enc.setBuffer(uTmp, offset: 0, index: 1)
+            enc.dispatchThreads(hGrid, threadsPerThreadgroup: hTG)
+            enc.setBuffer(vF32, offset: 0, index: 0)
+            enc.setBuffer(vTmp, offset: 0, index: 1)
+            enc.dispatchThreads(hGrid, threadsPerThreadgroup: hTG)
+            enc.memoryBarrier(scope: .buffers)
+
+            let vGrid = MTLSize(width: plan.dstChromaW, height: plan.dstChromaH, depth: 1)
+            let vTG = GPUContext.threadgroupSize2D(for: vPipe, width: plan.dstChromaW, height: plan.dstChromaH)
+            enc.setComputePipelineState(vPipe)
+            enc.setBytes(&vParams, length: MemoryLayout<LanczosParamsMetal>.size, index: 2)
+            enc.setBuffer(uTmp, offset: 0, index: 0)
+            enc.setBuffer(uScaled, offset: 0, index: 1)
+            enc.dispatchThreads(vGrid, threadsPerThreadgroup: vTG)
+            enc.setBuffer(vTmp, offset: 0, index: 0)
+            enc.setBuffer(vScaled, offset: 0, index: 1)
+            enc.dispatchThreads(vGrid, threadsPerThreadgroup: vTG)
+            enc.memoryBarrier(scope: .buffers)
         } else {
-            // MPEG-2 4:2:0 left-sited chroma uses 0.25 horizontal offset and 0.5 vertical offset.
-            scaledF32 = try runLanczos3Buffer(
-                srcBuf: srcF32,
-                srcWidth: srcWidth,
-                srcHeight: srcHeight,
-                dstWidth: dstWidth,
-                dstHeight: dstHeight,
-                horizontalSitingOffset: 0.25,
-                verticalSitingOffset: 0.5
-            )
+            uScaled = uF32
+            vScaled = vF32
         }
 
-        let outBuf = try context.makeSharedBuffer(length: dstCount * 2)
-        try context.runCommandBuffer(stage: "ArtCNN.chromaQuantize") { cmdBuf in
-            guard let enc = cmdBuf.makeComputeCommandEncoder() else {
-                throw CharlotteGPUError.executionFailed(stage: "ArtCNN", reason: "No compute encoder.")
-            }
-            var countU = UInt32(dstCount)
-            enc.setComputePipelineState(quantPipe)
-            enc.setBuffer(scaledF32, offset: 0, index: 0)
-            enc.setBuffer(outBuf, offset: 0, index: 1)
-            enc.setBytes(&countU, length: 4, index: 2)
-            let tgW = min(quantPipe.maxTotalThreadsPerThreadgroup, max(1, dstCount))
-            enc.dispatchThreads(
-                MTLSize(width: dstCount, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: tgW, height: 1, depth: 1)
-            )
-            enc.endEncoding()
-        }
+        // 3. Quantize both U and V to 10-bit UInt16.
+        var dstCountU = UInt32(dstCount)
+        enc.setComputePipelineState(quantPipe)
+        enc.setBytes(&dstCountU, length: 4, index: 2)
+        enc.setBuffer(uScaled, offset: 0, index: 0)
+        enc.setBuffer(u10Out, offset: 0, index: 1)
+        GPUContext.dispatch1D(encoder: enc, pipeline: quantPipe, count: dstCount)
+        enc.setBuffer(vScaled, offset: 0, index: 0)
+        enc.setBuffer(v10Out, offset: 0, index: 1)
+        GPUContext.dispatch1D(encoder: enc, pipeline: quantPipe, count: dstCount)
 
-        return Data(bytes: outBuf.contents(), count: dstCount * 2)
+        enc.endEncoding()
+        cmdBuf.commit()
+
+        return ChromaSubmittedState(u10Buf: u10Out, v10Buf: v10Out, commandBuffer: cmdBuf)
     }
 
     /// Standard serpentine Floyd-Steinberg error-diffusion dithering from normalized FP32 `[0, 1]`
     /// to 10-bit `GRAY10` (`[64, 940]` limited or `[0, 1023]` full), matching `zimg` `dither_type="error_diffusion"`.
     internal static func floydSteinbergDitherTo10Bit(
+        luma: [Float],
+        width: Int,
+        height: Int,
+        range: ColorRange
+    ) -> Data {
+        var out = Data(count: width * height * 2)
+        luma.withUnsafeBufferPointer { src in
+            guard let srcBase = src.baseAddress else { return }
+            out.withUnsafeMutableBytes { raw in
+                guard let dstBase = raw.baseAddress else { return }
+                floydSteinbergDitherTo10Bit(
+                    luma: srcBase,
+                    width: width,
+                    height: height,
+                    range: range,
+                    destinationBytes: dstBase
+                )
+            }
+        }
+        return out
+    }
+
+    /// Zero-copy, bounds-check-free serpentine Floyd-Steinberg dithering reading directly from an `UnsafePointer<Float>`
+    /// (such as `lumaFP32Buf.contents()`) and writing packed little-endian 10-bit `UInt16` samples directly into
+    /// `destinationBytes`, preserving **bit-exact (`maxDiff == 0`)** parity with the reference scalar implementation.
+    internal static func floydSteinbergDitherTo10Bit(
+        luma: UnsafePointer<Float>,
+        width: Int,
+        height: Int,
+        range: ColorRange,
+        destinationBytes: UnsafeMutableRawPointer
+    ) {
+        guard width > 0, height > 0 else { return }
+        let scale: Float = (range == .limited) ? 876.0 : 1023.0
+        let offset: Float = (range == .limited) ? 64.0 : 0.0
+        let w7: Float = 7.0 / 16.0
+        let w3: Float = 3.0 / 16.0
+        let w5: Float = 5.0 / 16.0
+        let w1: Float = 1.0 / 16.0
+
+        let lineLen = width + 2
+        let storage = UnsafeMutablePointer<Float>.allocate(capacity: lineLen * 2)
+        defer { storage.deallocate() }
+        storage.initialize(repeating: 0.0, count: lineLen * 2)
+
+        var currErr = storage
+        var nextErr = storage.advanced(by: lineLen)
+
+        let isU16Aligned = (Int(bitPattern: destinationBytes) & 1) == 0
+
+        if isU16Aligned {
+            let dst = destinationBytes.assumingMemoryBound(to: UInt16.self)
+            for y in 0..<height {
+                let rowSrc = luma.advanced(by: y * width)
+                let rowDst = dst.advanced(by: y * width)
+                var carry: Float = 0.0
+                var nCurr: Float = 0.0
+                var nNext: Float = 0.0
+
+                if (y & 1) == 0 {
+                    // Forward serpentine scan: exact addition order matches reference `nextErr` and `currErr`.
+                    for x in 0..<width {
+                        let rawScaled = rowSrc[x] * scale + offset
+                        let base: Float = rawScaled > 0.0 ? (rawScaled < 1023.0 ? rawScaled : 1023.0) : 0.0
+                        let curE = currErr[x + 1] + carry
+                        let sum = base + curE
+                        let target: Float = sum > 0.0 ? (sum < 1023.0 ? sum : 1023.0) : 0.0
+                        let qf = (target + 0.5).rounded(.down)
+                        let err = target - qf
+
+                        carry = err * w7
+                        nextErr[x] = nCurr + err * w3
+                        nCurr = nNext + err * w5
+                        nNext = err * w1
+
+                        rowDst[x] = UInt16(qf).littleEndian
+                    }
+                    nextErr[width] = nCurr
+                    nextErr[width + 1] = nNext
+                } else {
+                    // Backward serpentine scan.
+                    var x = width - 1
+                    while x >= 0 {
+                        let rawScaled = rowSrc[x] * scale + offset
+                        let base: Float = rawScaled > 0.0 ? (rawScaled < 1023.0 ? rawScaled : 1023.0) : 0.0
+                        let curE = currErr[x + 1] + carry
+                        let sum = base + curE
+                        let target: Float = sum > 0.0 ? (sum < 1023.0 ? sum : 1023.0) : 0.0
+                        let qf = (target + 0.5).rounded(.down)
+                        let err = target - qf
+
+                        carry = err * w7
+                        nextErr[x + 2] = nCurr + err * w3
+                        nCurr = nNext + err * w5
+                        nNext = err * w1
+
+                        rowDst[x] = UInt16(qf).littleEndian
+                        x &-= 1
+                    }
+                    nextErr[1] = nCurr
+                    nextErr[0] = nNext
+                }
+                swap(&currErr, &nextErr)
+            }
+        } else {
+            let dst = destinationBytes.assumingMemoryBound(to: UInt8.self)
+            for y in 0..<height {
+                let rowBase = y * width
+                let rowSrc = luma.advanced(by: rowBase)
+                var carry: Float = 0.0
+                var nCurr: Float = 0.0
+                var nNext: Float = 0.0
+
+                if (y & 1) == 0 {
+                    for x in 0..<width {
+                        let rawScaled = rowSrc[x] * scale + offset
+                        let base: Float = rawScaled > 0.0 ? (rawScaled < 1023.0 ? rawScaled : 1023.0) : 0.0
+                        let curE = currErr[x + 1] + carry
+                        let sum = base + curE
+                        let target: Float = sum > 0.0 ? (sum < 1023.0 ? sum : 1023.0) : 0.0
+                        let qf = (target + 0.5).rounded(.down)
+                        let err = target - qf
+
+                        carry = err * w7
+                        nextErr[x] = nCurr + err * w3
+                        nCurr = nNext + err * w5
+                        nNext = err * w1
+
+                        let u = UInt16(qf)
+                        let byteIdx = (rowBase + x) * 2
+                        dst[byteIdx] = UInt8(u & 0xFF)
+                        dst[byteIdx + 1] = UInt8(u >> 8)
+                    }
+                    nextErr[width] = nCurr
+                    nextErr[width + 1] = nNext
+                } else {
+                    var x = width - 1
+                    while x >= 0 {
+                        let rawScaled = rowSrc[x] * scale + offset
+                        let base: Float = rawScaled > 0.0 ? (rawScaled < 1023.0 ? rawScaled : 1023.0) : 0.0
+                        let curE = currErr[x + 1] + carry
+                        let sum = base + curE
+                        let target: Float = sum > 0.0 ? (sum < 1023.0 ? sum : 1023.0) : 0.0
+                        let qf = (target + 0.5).rounded(.down)
+                        let err = target - qf
+
+                        carry = err * w7
+                        nextErr[x + 2] = nCurr + err * w3
+                        nCurr = nNext + err * w5
+                        nNext = err * w1
+
+                        let u = UInt16(qf)
+                        let byteIdx = (rowBase + x) * 2
+                        dst[byteIdx] = UInt8(u & 0xFF)
+                        dst[byteIdx + 1] = UInt8(u >> 8)
+                        x &-= 1
+                    }
+                    nextErr[1] = nCurr
+                    nextErr[0] = nNext
+                }
+                swap(&currErr, &nextErr)
+            }
+        }
+    }
+
+    /// Reference scalar `Array<Float>` Floyd-Steinberg implementation retained strictly for bit-exact parity testing.
+    internal static func floydSteinbergDitherTo10BitReference(
         luma: [Float],
         width: Int,
         height: Int,
@@ -917,8 +1677,6 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
                 for i in 0..<(width + 2) {
                     nextErr[i] = 0
                 }
-
-                // Serpentine scan eliminates directional error-diffusion artifacts.
                 let forward = (y & 1) == 0
                 if forward {
                     for x in 0..<width {

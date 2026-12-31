@@ -115,6 +115,20 @@ public final class GPUContext: @unchecked Sendable {
         return pipeline
     }
 
+    internal struct Promote16ParamsMetal {
+        var count: UInt32
+        var srcOffset: UInt32
+        var isFullRange: UInt32
+        var isChroma: UInt32
+    }
+
+    internal struct NormalizePlaneParamsMetal {
+        var count: UInt32
+        var srcOffset: UInt32
+        var offset: Float
+        var scale: Float
+    }
+
     /// Allocates a shared-memory `MTLBuffer` initialized with `data`, or throws ``CharlotteGPUError/bufferAllocationFailed(byteCount:)``.
     internal func makeSharedBuffer(from data: Data) throws -> any MTLBuffer {
         let length = max(data.count, 4)
@@ -122,9 +136,12 @@ public final class GPUContext: @unchecked Sendable {
             throw CharlotteGPUError.bufferAllocationFailed(byteCount: length)
         }
         if !data.isEmpty {
-            data.withUnsafeBytes { raw in
-                if let base = raw.baseAddress {
-                    buffer.contents().copyMemory(from: base, byteCount: data.count)
+            // Drain NS_RETURNS_INNER_POINTER autorelease from MTLBuffer.contents() deterministically.
+            autoreleasepool {
+                data.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        buffer.contents().copyMemory(from: base, byteCount: data.count)
+                    }
                 }
             }
         }
@@ -138,6 +155,113 @@ public final class GPUContext: @unchecked Sendable {
             throw CharlotteGPUError.bufferAllocationFailed(byteCount: allocated)
         }
         return buffer
+    }
+
+    /// Allocates an uninitialized GPU-private `MTLBuffer` of `byteCount` bytes for intermediate device-only passes.
+    internal func makePrivateBuffer(length byteCount: Int) throws -> any MTLBuffer {
+        let allocated = max(byteCount, 4)
+        guard let buffer = device.makeBuffer(length: allocated, options: .storageModePrivate) else {
+            throw CharlotteGPUError.bufferAllocationFailed(byteCount: allocated)
+        }
+        return buffer
+    }
+
+    /// Encodes a bit-exact GPU promotion from `yuv420p8` or `yuv420p10` into a 16-bit `UInt16` buffer,
+    /// matching ``YUV420Frame/promotedTo16Bit()`` with `maxDiff == 0`.
+    internal func encodePromotePlaneTo16Bit(
+        encoder: any MTLComputeCommandEncoder,
+        srcBuf: any MTLBuffer,
+        srcElementOffset: Int = 0,
+        dstBuf: any MTLBuffer,
+        count: Int,
+        format: YUVPixelFormat,
+        range: ColorRange,
+        isChroma: Bool
+    ) throws {
+        guard count > 0 else { return }
+        switch format {
+        case .yuv420p8:
+            let pipe = try computePipeline(library: "Resampling", function: "promote_u8_to_u16")
+            var params = Promote16ParamsMetal(
+                count: UInt32(count),
+                srcOffset: UInt32(srcElementOffset),
+                isFullRange: range == .full ? 1 : 0,
+                isChroma: isChroma ? 1 : 0
+            )
+            encoder.setComputePipelineState(pipe)
+            encoder.setBuffer(srcBuf, offset: 0, index: 0)
+            encoder.setBuffer(dstBuf, offset: 0, index: 1)
+            encoder.setBytes(&params, length: MemoryLayout<Promote16ParamsMetal>.size, index: 2)
+            Self.dispatch1D(encoder: encoder, pipeline: pipe, count: count)
+        case .yuv420p10:
+            let pipe = try computePipeline(library: "Resampling", function: "promote_u10_to_u16")
+            var params = Promote16ParamsMetal(
+                count: UInt32(count),
+                srcOffset: UInt32(srcElementOffset),
+                isFullRange: range == .full ? 1 : 0,
+                isChroma: isChroma ? 1 : 0
+            )
+            encoder.setComputePipelineState(pipe)
+            encoder.setBuffer(srcBuf, offset: 0, index: 0)
+            encoder.setBuffer(dstBuf, offset: 0, index: 1)
+            encoder.setBytes(&params, length: MemoryLayout<Promote16ParamsMetal>.size, index: 2)
+            Self.dispatch1D(encoder: encoder, pipeline: pipe, count: count)
+        case .yuv420p16:
+            let pipe = try computePipeline(library: "Resampling", function: "copy_u16")
+            var countU = UInt32(count)
+            encoder.setComputePipelineState(pipe)
+            encoder.setBuffer(srcBuf, offset: srcElementOffset * 2, index: 0)
+            encoder.setBuffer(dstBuf, offset: 0, index: 1)
+            encoder.setBytes(&countU, length: MemoryLayout<UInt32>.size, index: 2)
+            Self.dispatch1D(encoder: encoder, pipeline: pipe, count: count)
+        }
+    }
+
+    /// Promotes a single packed plane (`yuv420p8`, `yuv420p10`, or `yuv420p16`) to 16-bit on the GPU.
+    internal func promotePlaneTo16Bit(
+        _ plane: Data,
+        from format: YUVPixelFormat,
+        range: ColorRange,
+        isChroma: Bool
+    ) throws -> Data {
+        if format == .yuv420p16 {
+            return plane
+        }
+        return try autoreleasepool {
+            let count = plane.count / format.bytesPerSample
+            let srcBuf = try makeSharedBuffer(from: plane)
+            let dstBuf = try makeSharedBuffer(length: count * 2)
+            try runCommandBuffer(stage: "GPUContext.promoteTo16Bit") { cmdBuf in
+                guard let enc = cmdBuf.makeComputeCommandEncoder() else {
+                    throw CharlotteGPUError.executionFailed(stage: "GPUContext", reason: "No compute encoder.")
+                }
+                try encodePromotePlaneTo16Bit(
+                    encoder: enc,
+                    srcBuf: srcBuf,
+                    srcElementOffset: 0,
+                    dstBuf: dstBuf,
+                    count: count,
+                    format: format,
+                    range: range,
+                    isChroma: isChroma
+                )
+                enc.endEncoding()
+            }
+            return Data(bytes: dstBuf.contents(), count: count * 2)
+        }
+    }
+
+    /// Dispatches a 1D compute grid sized cleanly to the pipeline's threadgroup limit.
+    internal static func dispatch1D(
+        encoder: any MTLComputeCommandEncoder,
+        pipeline: any MTLComputePipelineState,
+        count: Int
+    ) {
+        let tgW = min(pipeline.maxTotalThreadsPerThreadgroup, max(1, count))
+        encoder.dispatchThreads(
+            MTLSize(width: count, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgW, height: 1, depth: 1)
+        )
     }
 
     /// Allocates a 2D `MTLTexture` with the requested pixel format and usage flags.

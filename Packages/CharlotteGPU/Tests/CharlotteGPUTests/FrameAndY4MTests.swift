@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import CharlotteGPU
+@testable import CharlotteGPU
 import Foundation
 import Testing
 
@@ -134,5 +134,64 @@ struct FrameAndY4MTests {
         #expect(frame.green == [0.2, 0.5, 0.8, 0.0])
         #expect(frame.blue == [0.3, 0.6, 0.9, 0.5])
         #expect(frame.interleavedRGB() == interleaved)
+    }
+
+    @Test func `GPU promoteTo16Bit is bit-exact against CPU promotedTo16Bit across all 256 8-bit and 1024 10-bit values`() throws {
+        let context = try GPUContext()
+
+        // 1. Exhaustive 8-bit (all 256 values 0...255) for limited & full, luma & chroma.
+        let allU8 = Data((0..<256).map { UInt8($0) })
+        // 16x16 luma (256 bytes) + 8x8 chroma (64 bytes, test 4 chunks of 64 to cover all 256 chroma values!)
+        for range in ColorRange.allCases {
+            let meta = ColorMetadata(primaries: .bt709, transfer: .bt709, matrix: .smpte170m, range: range)
+            let cpuLumaFrame = try YUV420Frame(
+                width: 16, height: 16, format: .yuv420p8, colorMetadata: meta,
+                yPlane: allU8, uPlane: Data(repeating: 128, count: 64), vPlane: Data(repeating: 128, count: 64)
+            )
+            let cpuLuma16 = cpuLumaFrame.promotedTo16Bit().yPlane
+            let gpuLuma16 = try context.promotePlaneTo16Bit(allU8, from: .yuv420p8, range: range, isChroma: false)
+            #expect(gpuLuma16 == cpuLuma16)
+
+            // 32x32 frame has 16x16 = 256 chroma samples, covering all 256 U/V values simultaneously!
+            let cpuChromaFrame = try YUV420Frame(
+                width: 32, height: 32, format: .yuv420p8, colorMetadata: meta,
+                yPlane: Data(repeating: 16, count: 1024), uPlane: allU8, vPlane: allU8
+            )
+            let cpuChroma16 = cpuChromaFrame.promotedTo16Bit().uPlane
+            let gpuChroma16 = try context.promotePlaneTo16Bit(allU8, from: .yuv420p8, range: range, isChroma: true)
+            #expect(gpuChroma16 == cpuChroma16)
+        }
+
+        // 2. Exhaustive 10-bit (all 1024 legal values 0...1023 plus out-of-range clamping values > 1023).
+        var u10Samples = (0..<1024).map { UInt16($0) }
+        u10Samples.append(contentsOf: [1024, 1025, 2048, 32768, 65535])
+        // Pad to 33*32 = 1056 elements for luma, and 66*64 -> 33*32 = 1056 chroma elements.
+        while u10Samples.count < 33 * 32 {
+            u10Samples.append(UInt16(u10Samples.count % 1024))
+        }
+        let allU10 = YUV420Frame.packUInt16LE(u10Samples)
+
+        for range in ColorRange.allCases {
+            let meta = ColorMetadata(primaries: .bt709, transfer: .bt709, matrix: .smpte170m, range: range)
+            let cpuLumaFrame = try YUV420Frame(
+                width: 33, height: 32, format: .yuv420p10, colorMetadata: meta,
+                yPlane: allU10,
+                uPlane: Data(count: 17 * 16 * 2),
+                vPlane: Data(count: 17 * 16 * 2)
+            )
+            let cpuLuma16 = cpuLumaFrame.promotedTo16Bit().yPlane
+            let gpuLuma16 = try context.promotePlaneTo16Bit(allU10, from: .yuv420p10, range: range, isChroma: false)
+            #expect(gpuLuma16 == cpuLuma16)
+
+            let cpuChromaFrame = try YUV420Frame(
+                width: 66, height: 64, format: .yuv420p10, colorMetadata: meta,
+                yPlane: Data(count: 66 * 64 * 2),
+                uPlane: allU10,
+                vPlane: allU10
+            )
+            let cpuChroma16 = cpuChromaFrame.promotedTo16Bit().uPlane
+            let gpuChroma16 = try context.promotePlaneTo16Bit(allU10, from: .yuv420p10, range: range, isChroma: true)
+            #expect(gpuChroma16 == cpuChroma16)
+        }
     }
 }

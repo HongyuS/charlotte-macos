@@ -89,26 +89,159 @@ public final class Finalize10BitStage: Sendable {
         }
     }
 
-    /// Down-quantizes a 16-bit (or promoted) ``YUV420Frame`` to 10-bit `YUV420P10` with `RANDOM` dithering
-    /// and optional TV limited-range clamping (`[64, 940]` Y, `[64, 960]` UV).
+    /// Down-quantizes a 16-bit (or GPU-promoted) ``YUV420Frame`` to 10-bit `YUV420P10` with `RANDOM` dithering
+    /// and optional TV limited-range clamping (`[64, 940]` Y, `[64, 960]` UV) inside a single command buffer.
     public func finalize(frame: YUV420Frame, frameIndex: UInt32 = 0) throws -> YUV420Frame {
         try autoreleasepool {
             try Task.checkCancellation()
-            let frame16 = frame.promotedTo16Bit()
-            let yIn = try context.makeSharedBuffer(from: frame16.yPlane)
-            let uIn = try context.makeSharedBuffer(from: frame16.uPlane)
-            let vIn = try context.makeSharedBuffer(from: frame16.vPlane)
+            let w = frame.width
+            let h = frame.height
+            let cw = frame.chromaWidth
+            let ch = frame.chromaHeight
 
-            return try finalizeBuffers(
-                y16Buf: yIn,
-                u16Buf: uIn,
-                v16Buf: vIn,
-                width: frame16.width,
-                height: frame16.height,
-                colorMetadata: frame16.colorMetadata,
-                frameIndex: frameIndex
+            let rawY = try context.makeSharedBuffer(from: frame.yPlane)
+            let rawU = try context.makeSharedBuffer(from: frame.uPlane)
+            let rawV = try context.makeSharedBuffer(from: frame.vPlane)
+
+            let y16: any MTLBuffer
+            let u16: any MTLBuffer
+            let v16: any MTLBuffer
+            if frame.format == .yuv420p16 {
+                y16 = rawY
+                u16 = rawU
+                v16 = rawV
+            } else {
+                y16 = try context.makePrivateBuffer(length: w * h * 2)
+                u16 = try context.makePrivateBuffer(length: cw * ch * 2)
+                v16 = try context.makePrivateBuffer(length: cw * ch * 2)
+            }
+
+            let yOut = try context.makeSharedBuffer(length: w * h * 2)
+            let uOut = try context.makeSharedBuffer(length: cw * ch * 2)
+            let vOut = try context.makeSharedBuffer(length: cw * ch * 2)
+
+            try context.runCommandBuffer(stage: "Finalize10Bit.finalize") { cmdBuf in
+                guard let enc = cmdBuf.makeComputeCommandEncoder() else {
+                    throw CharlotteGPUError.executionFailed(stage: "Finalize10Bit", reason: "No compute encoder.")
+                }
+                if frame.format != .yuv420p16 {
+                    try context.encodePromotePlaneTo16Bit(
+                        encoder: enc, srcBuf: rawY, dstBuf: y16, count: w * h,
+                        format: frame.format, range: frame.colorMetadata.range, isChroma: false
+                    )
+                    try context.encodePromotePlaneTo16Bit(
+                        encoder: enc, srcBuf: rawU, dstBuf: u16, count: cw * ch,
+                        format: frame.format, range: frame.colorMetadata.range, isChroma: true
+                    )
+                    try context.encodePromotePlaneTo16Bit(
+                        encoder: enc, srcBuf: rawV, dstBuf: v16, count: cw * ch,
+                        format: frame.format, range: frame.colorMetadata.range, isChroma: true
+                    )
+                    enc.memoryBarrier(scope: .buffers)
+                }
+                try encodeFinalize(
+                    into: enc,
+                    y16Buf: y16,
+                    u16Buf: u16,
+                    v16Buf: v16,
+                    y10Out: yOut,
+                    u10Out: uOut,
+                    v10Out: vOut,
+                    width: w,
+                    height: h,
+                    colorMetadata: frame.colorMetadata,
+                    frameIndex: frameIndex
+                )
+                enc.endEncoding()
+            }
+
+            return try YUV420Frame(
+                width: w,
+                height: h,
+                format: .yuv420p10,
+                colorMetadata: frame.colorMetadata,
+                yPlane: Data(bytes: yOut.contents(), count: w * h * 2),
+                uPlane: Data(bytes: uOut.contents(), count: cw * ch * 2),
+                vPlane: Data(bytes: vOut.contents(), count: cw * ch * 2)
             )
         }
+    }
+
+    internal func encodeMaskedMerge(
+        into encoder: any MTLComputeCommandEncoder,
+        clipA: any MTLBuffer,
+        clipB: any MTLBuffer,
+        mask: any MTLBuffer,
+        pixelCount: Int,
+        outputBuf: (any MTLBuffer)? = nil
+    ) throws -> any MTLBuffer {
+        let dst = try outputBuf ?? context.makePrivateBuffer(length: pixelCount * 2)
+        let pipe = try context.computePipeline(library: "Finalize10Bit", function: "masked_merge_u16")
+        var countU = UInt32(pixelCount)
+        encoder.setComputePipelineState(pipe)
+        encoder.setBuffer(clipA, offset: 0, index: 0)
+        encoder.setBuffer(clipB, offset: 0, index: 1)
+        encoder.setBuffer(mask, offset: 0, index: 2)
+        encoder.setBuffer(dst, offset: 0, index: 3)
+        encoder.setBytes(&countU, length: 4, index: 4)
+        GPUContext.dispatch1D(encoder: encoder, pipeline: pipe, count: pixelCount)
+        encoder.memoryBarrier(scope: .buffers)
+        return dst
+    }
+
+    internal func encodeFinalize(
+        into encoder: any MTLComputeCommandEncoder,
+        y16Buf: any MTLBuffer,
+        u16Buf: any MTLBuffer,
+        v16Buf: any MTLBuffer,
+        y10Out: any MTLBuffer,
+        u10Out: any MTLBuffer,
+        v10Out: any MTLBuffer,
+        width: Int,
+        height: Int,
+        colorMetadata: ColorMetadata,
+        frameIndex: UInt32
+    ) throws {
+        let cw = (width + 1) / 2
+        let ch = (height + 1) / 2
+        let pipe = try context.computePipeline(library: "Finalize10Bit", function: "finalize_u16_to_u10")
+        let limitTV = configuration.clampToLimitedRange && colorMetadata.range == .limited
+        let yMin: UInt32 = limitTV ? 64 : 0
+        let yMax: UInt32 = limitTV ? 940 : 1023
+        let uvMin: UInt32 = limitTV ? 64 : 0
+        let uvMax: UInt32 = limitTV ? 960 : 1023
+        let ditherFlag: UInt32 = configuration.enableRandomDither ? 1 : 0
+
+        encoder.setComputePipelineState(pipe)
+
+        func encodePlane(
+            src: any MTLBuffer,
+            dst: any MTLBuffer,
+            w: Int,
+            h: Int,
+            salt: UInt32,
+            minV: UInt32,
+            maxV: UInt32
+        ) {
+            var params = FinalizeParamsMetal(
+                width: UInt32(w),
+                height: UInt32(h),
+                frameIndex: frameIndex,
+                planeSalt: salt,
+                minVal: minV,
+                maxVal: maxV,
+                enableDither: ditherFlag
+            )
+            encoder.setBuffer(src, offset: 0, index: 0)
+            encoder.setBuffer(dst, offset: 0, index: 1)
+            encoder.setBytes(&params, length: MemoryLayout<FinalizeParamsMetal>.size, index: 2)
+            let tg = GPUContext.threadgroupSize2D(for: pipe, width: w, height: h)
+            encoder.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: tg)
+        }
+
+        encodePlane(src: y16Buf, dst: y10Out, w: width, h: height, salt: 0x9E37_79B9, minV: yMin, maxV: yMax)
+        encodePlane(src: u16Buf, dst: u10Out, w: cw, h: ch, salt: 0x85EB_CA6B, minV: uvMin, maxV: uvMax)
+        encodePlane(src: v16Buf, dst: v10Out, w: cw, h: ch, salt: 0xC2B2_AE35, minV: uvMin, maxV: uvMax)
     }
 
     internal func maskedMergeBuffer(
@@ -118,97 +251,15 @@ public final class Finalize10BitStage: Sendable {
         pixelCount: Int
     ) throws -> any MTLBuffer {
         let dst = try context.makeSharedBuffer(length: pixelCount * 2)
-        let pipe = try context.computePipeline(library: "Finalize10Bit", function: "masked_merge_u16")
         try context.runCommandBuffer(stage: "Finalize10Bit.maskedMerge") { cmdBuf in
             guard let enc = cmdBuf.makeComputeCommandEncoder() else {
                 throw CharlotteGPUError.executionFailed(stage: "Finalize10Bit", reason: "No compute encoder.")
             }
-            var countU = UInt32(pixelCount)
-            enc.setComputePipelineState(pipe)
-            enc.setBuffer(clipA, offset: 0, index: 0)
-            enc.setBuffer(clipB, offset: 0, index: 1)
-            enc.setBuffer(mask, offset: 0, index: 2)
-            enc.setBuffer(dst, offset: 0, index: 3)
-            enc.setBytes(&countU, length: 4, index: 4)
-            let tgW = min(pipe.maxTotalThreadsPerThreadgroup, max(1, pixelCount))
-            enc.dispatchThreads(
-                MTLSize(width: pixelCount, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: tgW, height: 1, depth: 1)
+            _ = try encodeMaskedMerge(
+                into: enc, clipA: clipA, clipB: clipB, mask: mask, pixelCount: pixelCount, outputBuf: dst
             )
             enc.endEncoding()
         }
         return dst
-    }
-
-    internal func finalizeBuffers(
-        y16Buf: any MTLBuffer,
-        u16Buf: any MTLBuffer,
-        v16Buf: any MTLBuffer,
-        width: Int,
-        height: Int,
-        colorMetadata: ColorMetadata,
-        frameIndex: UInt32
-    ) throws -> YUV420Frame {
-        let cw = (width + 1) / 2
-        let ch = (height + 1) / 2
-
-        let yOut = try context.makeSharedBuffer(length: width * height * 2)
-        let uOut = try context.makeSharedBuffer(length: cw * ch * 2)
-        let vOut = try context.makeSharedBuffer(length: cw * ch * 2)
-
-        let pipe = try context.computePipeline(library: "Finalize10Bit", function: "finalize_u16_to_u10")
-        let limitTV = configuration.clampToLimitedRange && colorMetadata.range == .limited
-        let yMin: UInt32 = limitTV ? 64 : 0
-        let yMax: UInt32 = limitTV ? 940 : 1023
-        let uvMin: UInt32 = limitTV ? 64 : 0
-        let uvMax: UInt32 = limitTV ? 960 : 1023
-        let ditherFlag: UInt32 = configuration.enableRandomDither ? 1 : 0
-
-        try context.runCommandBuffer(stage: "Finalize10Bit.quantize") { cmdBuf in
-            guard let enc = cmdBuf.makeComputeCommandEncoder() else {
-                throw CharlotteGPUError.executionFailed(stage: "Finalize10Bit", reason: "No compute encoder.")
-            }
-            enc.setComputePipelineState(pipe)
-
-            func encodePlane(
-                src: any MTLBuffer,
-                dst: any MTLBuffer,
-                w: Int,
-                h: Int,
-                salt: UInt32,
-                minV: UInt32,
-                maxV: UInt32
-            ) {
-                var params = FinalizeParamsMetal(
-                    width: UInt32(w),
-                    height: UInt32(h),
-                    frameIndex: frameIndex,
-                    planeSalt: salt,
-                    minVal: minV,
-                    maxVal: maxV,
-                    enableDither: ditherFlag
-                )
-                enc.setBuffer(src, offset: 0, index: 0)
-                enc.setBuffer(dst, offset: 0, index: 1)
-                enc.setBytes(&params, length: MemoryLayout<FinalizeParamsMetal>.size, index: 2)
-                let tg = GPUContext.threadgroupSize2D(for: pipe, width: w, height: h)
-                enc.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: tg)
-            }
-
-            encodePlane(src: y16Buf, dst: yOut, w: width, h: height, salt: 0x9E37_79B9, minV: yMin, maxV: yMax)
-            encodePlane(src: u16Buf, dst: uOut, w: cw, h: ch, salt: 0x85EB_CA6B, minV: uvMin, maxV: uvMax)
-            encodePlane(src: v16Buf, dst: vOut, w: cw, h: ch, salt: 0xC2B2_AE35, minV: uvMin, maxV: uvMax)
-            enc.endEncoding()
-        }
-
-        return try YUV420Frame(
-            width: width,
-            height: height,
-            format: .yuv420p10,
-            colorMetadata: colorMetadata,
-            yPlane: Data(bytes: yOut.contents(), count: width * height * 2),
-            uPlane: Data(bytes: uOut.contents(), count: cw * ch * 2),
-            vPlane: Data(bytes: vOut.contents(), count: cw * ch * 2)
-        )
     }
 }

@@ -100,6 +100,46 @@ kernel void deblock_wavefront_16(
     }
 }
 
+/// Single-threadgroup wavefront kernel executing ALL diagonals `d = 0 ... 2*(blocksY - 1) + (blocksX - 1)`
+/// inside ONE threadgroup of `blocksY` threads (`blocksY <= maxTotalThreadsPerThreadgroup`, covering up to
+/// 4096px vertical height). Replaces 1000+ global command-encoder barriers with fast on-chip
+/// `threadgroup_barrier(mem_flags::mem_device)` while preserving exact `deblock_wavefront_16` dependency order.
+kernel void deblock_wavefront_tg_16(
+    device uint16_t* plane [[buffer(0)]],
+    constant DeblockParams& p [[buffer(1)]],
+    uint by [[thread_index_in_threadgroup]]
+) {
+    uint maxDiag = 2u * (p.blocksY - 1u) + (p.blocksX - 1u);
+    int w = int(p.width);
+
+    for (uint d = 0u; d <= maxDiag; ++d) {
+        if (by < p.blocksY && 2u * by <= d) {
+            uint bx = d - 2u * by;
+            if (bx < p.blocksX) {
+                uint x0 = bx * 4u;
+                uint y0 = by * 4u;
+
+                if (by > 0u && y0 + 2u < p.height) {
+                    uint xMax = min(x0 + 4u, p.width);
+                    for (uint x = x0; x < xMax; ++x) {
+                        device uint16_t* ptr = plane + y0 * p.width + x;
+                        deblock_line(ptr, w, p.alpha, p.beta, p.c0, p.one, p.peak);
+                    }
+                }
+
+                if (bx > 0u && x0 + 2u < p.width) {
+                    uint yMax = min(y0 + 4u, p.height);
+                    for (uint y = y0; y < yMax; ++y) {
+                        device uint16_t* ptr = plane + y * p.width + x0;
+                        deblock_line(ptr, 1, p.alpha, p.beta, p.c0, p.one, p.peak);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+}
+
 /// Applies the `deblock_qed` 8x8 block-border mask when `quant2 == 0`.
 ///
 /// Matches `vsdenoise.deblock_qed`:
