@@ -482,11 +482,12 @@ jobs:
           echo "=== 2. Dynamic linkage purity (Apple system libs only) ==="
           OTOOL_OUT="$(otool -L "${BIN}")"
           echo "${OTOOL_OUT}"
-          if grep -qE '(/opt/homebrew/|/usr/local/|/Users/|/nix/)' <<< "${OTOOL_OUT}"; then
+          OTOOL_DEPS="$(awk 'NR > 1 {print $1}' <<< "${OTOOL_OUT}")"
+          if grep -qE '(/opt/homebrew/|/usr/local/|/Users/|/nix/)' <<< "${OTOOL_DEPS}"; then
             echo "::error::FFmpeg links non-system dynamic libraries!"
             exit 1
           fi
-          BAD_LIBS="$(awk 'NR > 1 {print $1}' <<< "${OTOOL_OUT}" | grep -vE '^(/System/Library/|/usr/lib/)' || true)"
+          BAD_LIBS="$(grep -vE '^(/System/Library/|/usr/lib/)' <<< "${OTOOL_DEPS}" || true)"
           if [[ -n "${BAD_LIBS}" ]]; then
             echo "::error::Unexpected dynamic library linkage: ${BAD_LIBS}"
             exit 1

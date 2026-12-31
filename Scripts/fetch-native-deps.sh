@@ -214,13 +214,14 @@ verify_ffmpeg_binary() {
     fi
 
     otool_out="$(otool -L "${bin_path}")"
-    if grep -qE '(/opt/homebrew/|/usr/local/|/Users/|/nix/)' <<< "${otool_out}"; then
+    otool_deps="$(awk 'NR > 1 {print $1}' <<< "${otool_out}")"
+    if grep -qE '(/opt/homebrew/|/usr/local/|/Users/|/nix/)' <<< "${otool_deps}"; then
         echo "Error: ffmpeg binary has non-system dynamic library links:" >&2
         echo "${otool_out}" >&2
         exit 1
     fi
 
-    bad_libs="$(awk 'NR > 1 {print $1}' <<< "${otool_out}" | grep -vE '^(/System/Library/|/usr/lib/)' || true)"
+    bad_libs="$(grep -vE '^(/System/Library/|/usr/lib/)' <<< "${otool_deps}" || true)"
     if [[ -n "${bad_libs}" ]]; then
         echo "Error: ffmpeg binary links unexpected dynamic libraries:" >&2
         echo "${bad_libs}" >&2
