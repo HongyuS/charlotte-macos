@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
 # Download and verify prebuilt native arm64 dependencies for Charlotte for macOS:
-#   - Minimal static arm64 ffmpeg  -> .build/tools/ffmpeg
-#   - HarfBuzzSubset.xcframework   -> Vendor/HarfBuzzSubset.xcframework
+#   - Minimal static arm64 ffmpeg      -> .build/tools/ffmpeg
+#   - HarfBuzzSubset.xcframework       -> Vendor/HarfBuzzSubset.xcframework
+#   - Upstream third-party licenses    -> .build/tools/licenses/
 #
 # Configuration is read from Config/NativeDeps.env. Contributors do not compile
 # FFmpeg or HarfBuzz locally.
@@ -17,6 +18,7 @@ OVERRIDE_TAG=""
 FORCE=0
 FETCH_FFMPEG=1
 FETCH_HARFBUZZ=1
+FETCH_LICENSES=1
 USE_RELEASE_CHECKSUMS=0
 
 usage() {
@@ -27,6 +29,7 @@ Downloads and verifies the pinned prebuilt arm64 native toolchain archives from
 GitHub Releases into:
   - .build/tools/ffmpeg
   - Vendor/HarfBuzzSubset.xcframework
+  - .build/tools/licenses/
 
 Options:
   --tag <release-tag>        Override NATIVE_DEPS_TAG from Config/NativeDeps.env
@@ -35,6 +38,7 @@ Options:
                              (for testing a newly published release before pinning)
   --ffmpeg-only              Fetch and verify only .build/tools/ffmpeg
   --harfbuzz-only            Fetch and verify only Vendor/HarfBuzzSubset.xcframework
+  --licenses-only            Fetch and verify only .build/tools/licenses/
   --force                    Re-download and reinstall even if pinned checksums match
   -h, --help                 Show this help message
 EOF
@@ -57,11 +61,19 @@ while [[ $# -gt 0 ]]; do
         --ffmpeg-only)
             FETCH_FFMPEG=1
             FETCH_HARFBUZZ=0
+            FETCH_LICENSES=0
             shift
             ;;
         --harfbuzz-only)
             FETCH_FFMPEG=0
             FETCH_HARFBUZZ=1
+            FETCH_LICENSES=0
+            shift
+            ;;
+        --licenses-only)
+            FETCH_FFMPEG=0
+            FETCH_HARFBUZZ=0
+            FETCH_LICENSES=1
             shift
             ;;
         --force)
@@ -92,6 +104,7 @@ REPO="${NATIVE_DEPS_REPO:-}"
 TAG="${OVERRIDE_TAG:-${NATIVE_DEPS_TAG:-}}"
 FFMPEG_ARCHIVE="${FFMPEG_ARCHIVE:-ffmpeg-macos-arm64.tar.xz}"
 HARFBUZZ_SUBSET_ARCHIVE="${HARFBUZZ_SUBSET_ARCHIVE:-HarfBuzzSubset.xcframework.tar.xz}"
+LICENSES_ARCHIVE="${LICENSES_ARCHIVE:-licenses.tar.gz}"
 
 if [[ -z "${REPO}" ]]; then
     echo "Error: NATIVE_DEPS_REPO is not set in Config/NativeDeps.env." >&2
@@ -191,6 +204,9 @@ if [[ "${USE_RELEASE_CHECKSUMS}" -eq 1 ]]; then
     if [[ "${FETCH_HARFBUZZ}" -eq 1 ]]; then
         HARFBUZZ_SUBSET_SHA256="$(awk -v f="${HARFBUZZ_SUBSET_ARCHIVE}" '$2 == f {print $1}' "${SUMS_FILE}")"
     fi
+    if [[ "${FETCH_LICENSES}" -eq 1 ]]; then
+        LICENSES_SHA256="$(awk -v f="${LICENSES_ARCHIVE}" '$2 == f {print $1}' "${SUMS_FILE}")"
+    fi
 elif [[ -n "${OVERRIDE_TAG}" && "${OVERRIDE_TAG}" != "${NATIVE_DEPS_TAG:-}" ]]; then
     echo "Note: --tag '${OVERRIDE_TAG}' differs from Config/NativeDeps.env; verifying against pinned SHA-256 values." >&2
     echo "      Pass --use-release-checksums if testing an unpinned release." >&2
@@ -200,6 +216,7 @@ verify_ffmpeg_binary() {
     local bin_path="$1"
     local archs
     local otool_out
+    local otool_deps
     local bad_libs
 
     if [[ ! -x "${bin_path}" ]]; then
@@ -266,12 +283,44 @@ verify_harfbuzz_xcframework() {
 verify_tar_members() {
     local archive_path="$1"
     local bad_entries
-    bad_entries="$(tar -tJf "${archive_path}" | grep -E '(^/|^\.\.(/|$)|/\.\.(/|$))' || true)"
+    local unsafe_types
+    bad_entries="$(tar -tf "${archive_path}" | grep -E '(^/|^\.\.(/|$)|/\.\.(/|$))' || true)"
     if [[ -n "${bad_entries}" ]]; then
         echo "Error: Archive ${archive_path##*/} contains unsafe paths:" >&2
         echo "${bad_entries}" >&2
         exit 1
     fi
+    unsafe_types="$(tar -tvf "${archive_path}" | grep -E '^[lhcb]' || true)"
+    if [[ -n "${unsafe_types}" ]]; then
+        echo "Error: Archive ${archive_path##*/} contains unsafe link or device entries:" >&2
+        echo "${unsafe_types}" >&2
+        exit 1
+    fi
+}
+
+verify_licenses_dir() {
+    local lic_dir="$1"
+    local rel
+    local required=(
+        "ffmpeg/LICENSE.md"
+        "x265/COPYING"
+        "libvpx/LICENSE"
+        "libvpx/PATENTS"
+        "opus/COPYING"
+        "freetype/LICENSE_ELECTION.txt"
+        "freetype/GPLv2.TXT"
+        "harfbuzz/COPYING"
+        "fribidi/COPYING"
+        "libunibreak/LICENCE"
+        "libass/COPYING"
+    )
+    for rel in "${required[@]}"; do
+        if [[ ! -f "${lic_dir}/${rel}" ]]; then
+            echo "Error: Extracted licenses archive is missing expected file: ${rel}" >&2
+            exit 1
+        fi
+    done
+    echo "Verified upstream license notices (${#required[@]} required files present)."
 }
 
 install_ffmpeg() {
@@ -349,12 +398,53 @@ install_harfbuzz_xcframework() {
     echo "Installed Vendor/HarfBuzzSubset.xcframework"
 }
 
+install_licenses() {
+    validate_sha256_format "LICENSES_SHA256" "${LICENSES_SHA256:-}"
+
+    local dest_dir="${REPO_ROOT}/.build/tools"
+    local dest_lic="${dest_dir}/licenses"
+    local stamp_file="${dest_dir}/.licenses.sha256"
+    local expected_lower
+    expected_lower="$(printf '%s' "${LICENSES_SHA256}" | tr '[:upper:]' '[:lower:]')"
+
+    if [[ "${FORCE}" -eq 0 && -d "${dest_lic}" && -f "${stamp_file}" ]] \
+        && [[ "$(cat "${stamp_file}")" == "${expected_lower}" ]]; then
+        echo "Up to date: .build/tools/licenses (${expected_lower:0:12})"
+        verify_licenses_dir "${dest_lic}"
+        return 0
+    fi
+
+    local archive_path="${TMP_DIR}/${LICENSES_ARCHIVE}"
+    local extract_dir="${TMP_DIR}/licenses-extract"
+    mkdir -p "${extract_dir}"
+
+    download_asset "${LICENSES_ARCHIVE}" "${archive_path}"
+    verify_sha256 "${archive_path}" "${LICENSES_SHA256}"
+    verify_tar_members "${archive_path}"
+
+    tar -xzf "${archive_path}" -C "${extract_dir}"
+    verify_licenses_dir "${extract_dir}"
+
+    mkdir -p "${dest_dir}"
+    local staging_lic="${dest_dir}/.licenses.tmp.$$"
+    rm -rf "${staging_lic}"
+    cp -R "${extract_dir}" "${staging_lic}"
+    rm -rf "${dest_lic}"
+    mv "${staging_lic}" "${dest_lic}"
+    printf '%s\n' "${expected_lower}" > "${stamp_file}"
+    echo "Installed .build/tools/licenses"
+}
+
 if [[ "${FETCH_FFMPEG}" -eq 1 ]]; then
     install_ffmpeg
 fi
 
 if [[ "${FETCH_HARFBUZZ}" -eq 1 ]]; then
     install_harfbuzz_xcframework
+fi
+
+if [[ "${FETCH_LICENSES}" -eq 1 ]]; then
+    install_licenses
 fi
 
 if [[ "${USE_RELEASE_CHECKSUMS}" -eq 1 ]]; then
