@@ -1,0 +1,148 @@
+name: Charlotte
+options:
+  bundleIdPrefix: com.charlotte
+  deploymentTarget:
+    macOS: "27.0"
+  xcodeVersion: "27.3"
+  createIntermediateGroups: true
+  defaultConfig: Debug
+
+configFiles:
+  Debug: App/Config/Base.xcconfig
+  Release: App/Config/Base.xcconfig
+
+settings:
+  base:
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: YES
+    MACOSX_DEPLOYMENT_TARGET: "27.0"
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    ENABLE_HARDENED_RUNTIME: YES
+    MARKETING_VERSION: "3.0.2"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_LANGUAGE: en
+    DEAD_CODE_STRIPPING: YES
+
+packages:
+  CharlotteMedia:
+    path: Packages/CharlotteMedia
+  CharlotteResources:
+    path: Packages/CharlotteResources
+  CharlotteGPU:
+    path: Packages/CharlotteGPU
+  CharlotteEngine:
+    path: Packages/CharlotteEngine
+
+targets:
+  Charlotte:
+    type: application
+    platform: macOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: App/Sources
+      - path: App/Resources/Assets.xcassets
+        buildPhase: resources
+      - path: App/Resources/Models/ArtCNN_R8F64.onnx
+        buildPhase:
+          copyFiles:
+            destination: resources
+            subpath: Models
+      - path: App/Resources/Models/ArtCNN_LICENSE.txt
+        buildPhase:
+          copyFiles:
+            destination: resources
+            subpath: Licenses
+    dependencies:
+      - package: CharlotteMedia
+        product: CharlotteMedia
+      - package: CharlotteResources
+        product: CharlotteResources
+      - package: CharlotteGPU
+        product: CharlotteGPU
+      - package: CharlotteEngine
+        product: CharlotteEngine
+    settings:
+      base:
+        PRODUCT_NAME: Charlotte
+        PRODUCT_BUNDLE_IDENTIFIER: com.charlotte.macos
+        INFOPLIST_FILE: App/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: App/Charlotte.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: YES
+        COMBINE_HIDPI_IMAGES: YES
+        ENABLE_DEBUG_DYLIB: NO
+        ENABLE_HARDENED_RUNTIME: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+    postBuildScripts:
+      - name: Embed Bundled FFmpeg and Licenses
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          LIC_DIR="${BUILT_PRODUCTS_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Licenses"
+          mkdir -p "${LIC_DIR}"
+          if [[ -f "${SRCROOT}/LICENSE" ]]; then
+            cp -f "${SRCROOT}/LICENSE" "${LIC_DIR}/LICENSE"
+          fi
+          if [[ -f "${SRCROOT}/THIRD_PARTY_LICENSES/README.md" ]]; then
+            cp -f "${SRCROOT}/THIRD_PARTY_LICENSES/README.md" "${LIC_DIR}/THIRD_PARTY_LICENSES.md"
+          fi
+          if [[ -d "${SRCROOT}/.build/tools/licenses" ]]; then
+            rm -rf "${LIC_DIR}/native-deps"
+            cp -R "${SRCROOT}/.build/tools/licenses" "${LIC_DIR}/native-deps"
+          fi
+
+          FFMPEG_SRC="${SRCROOT}/.build/tools/ffmpeg"
+          if [[ -x "${FFMPEG_SRC}" ]]; then
+            FFMPEG_DST_DIR="${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}/CharlotteEngine/bin"
+            mkdir -p "${FFMPEG_DST_DIR}"
+            cp -f "${FFMPEG_SRC}" "${FFMPEG_DST_DIR}/ffmpeg"
+            chmod 0755 "${FFMPEG_DST_DIR}/ffmpeg"
+            SIGN_ID="${EXPANDED_CODE_SIGN_IDENTITY:-${CODE_SIGN_IDENTITY:--}}"
+            if [[ -n "${SIGN_ID}" ]]; then
+              codesign --force --options runtime --timestamp=none --sign "${SIGN_ID}" "${FFMPEG_DST_DIR}/ffmpeg" || true
+            fi
+          fi
+
+  CharlotteAppTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: App/Tests
+    dependencies:
+      - target: Charlotte
+      - package: CharlotteMedia
+        product: CharlotteMedia
+      - package: CharlotteResources
+        product: CharlotteResources
+      - package: CharlotteGPU
+        product: CharlotteGPU
+      - package: CharlotteEngine
+        product: CharlotteEngine
+    settings:
+      base:
+        PRODUCT_NAME: CharlotteAppTests
+        PRODUCT_BUNDLE_IDENTIFIER: com.charlotte.macos.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+
+schemes:
+  Charlotte:
+    build:
+      targets:
+        Charlotte: all
+        CharlotteAppTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - CharlotteAppTests
+    archive:
+      config: Release

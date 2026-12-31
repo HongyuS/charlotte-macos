@@ -1,0 +1,649 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+import AppKit
+import CharlotteEngine
+import CharlotteResources
+import Foundation
+
+/// High-performance Pure AppKit `NSTableView` cutscene queue controller:
+/// - Fixed 36pt rows (`usesAutomaticRowHeights = false`) for 120Hz scrolling across 1,000+ rows
+/// - O(1) in-place progress bar & status updates without `reloadData()`
+/// - 33ms coalesced probe metadata row updates
+/// - Strictly decoupled Inspector row selection (`selectedRowIndexes`) vs Column 0 batch checkmarks (`isChecked`)
+@MainActor
+public final class QueueViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
+    private enum ColumnID {
+        static let check = NSUserInterfaceItemIdentifier("check")
+        static let name = NSUserInterfaceItemIdentifier("name")
+        static let size = NSUserInterfaceItemIdentifier("size")
+        static let version = NSUserInterfaceItemIdentifier("version")
+        static let key = NSUserInterfaceItemIdentifier("key")
+        static let subtitles = NSUserInterfaceItemIdentifier("subtitles")
+        static let status = NSUserInterfaceItemIdentifier("status")
+        static let progress = NSUserInterfaceItemIdentifier("progress")
+    }
+
+    public let store: MainStore
+
+    /// Callbacks to `MainWindowController` for presenting sheets / Finder actions.
+    public var onRequestManualKey: ((_ item: QueueItem) -> Void)?
+    public var onRequestRevealOutput: ((_ item: QueueItem) -> Void)?
+    public var onRequestOpenOutputFolder: (() -> Void)?
+
+    private let scrollView = NSScrollView()
+    public let tableView = QueueTableView()
+    private let checkHeaderCell = TriStateCheckHeaderCell()
+    private let emptyStateView = NSStackView()
+    private let emptyTitleLabel = NSTextField(labelWithString: "")
+    private let emptyHintLabel = NSTextField(labelWithString: "")
+
+    private var visibleRowByID: [UUID: Int] = [:]
+    private var pendingProbeIDs = Set<UUID>()
+    private var probeFlushTask: Task<Void, Never>?
+    private var isSyncingSelection = false
+    private var observerIDs: [UUID] = []
+
+    private var checkColumnIndex = 0
+    private var statusColumnIndex = 6
+    private var progressColumnIndex = 7
+    private var metadataColumnIndexes = IndexSet([2, 3, 4, 5])
+
+    public init(store: MainStore) {
+        self.store = store
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    deinit {
+        probeFlushTask?.cancel()
+    }
+
+    public override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 720, height: 420))
+        root.translatesAutoresizingMaskIntoConstraints = false
+        view = root
+
+        configureTableView()
+        configureEmptyState()
+        bindStore()
+        reapplyLocalization()
+        reloadFullTablePreservingSelection()
+    }
+
+    public func cleanupObservers() {
+        probeFlushTask?.cancel()
+        probeFlushTask = nil
+        for id in observerIDs {
+            store.removeObserver(id)
+        }
+        observerIDs.removeAll()
+    }
+
+    // MARK: - Setup
+
+    private func configureTableView() {
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = false
+
+        tableView.style = .fullWidth
+        tableView.usesAutomaticRowHeights = false
+        tableView.rowHeight = 36
+        tableView.intercellSpacing = NSSize(width: 8, height: 0)
+        tableView.allowsMultipleSelection = true
+        tableView.allowsEmptySelection = true
+        tableView.allowsColumnReordering = false
+        tableView.allowsColumnResizing = true
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.gridStyleMask = [.solidHorizontalGridLineMask]
+        tableView.dataSource = self
+        tableView.delegate = self
+
+        tableView.contextMenuProvider = { [weak self] clickedRow in
+            self?.buildContextMenu(forClickedRow: clickedRow)
+        }
+        tableView.onSpaceToggleChecked = { [weak self] in
+            self?.toggleCheckedForSelectedRows()
+        }
+        tableView.onDeleteSelection = { [weak self] in
+            self?.removeSelectedRows()
+        }
+
+        let columns: [(NSUserInterfaceItemIdentifier, CGFloat, CGFloat, CGFloat?, Bool, QueueSortKey?)] = [
+            (ColumnID.check, 32, 32, 32, false, nil),
+            (ColumnID.name, 260, 180, nil, true, .name),
+            (ColumnID.size, 84, 64, 120, false, .size),
+            (ColumnID.version, 72, 56, 100, false, .version),
+            (ColumnID.key, 108, 84, 150, false, .key),
+            (ColumnID.subtitles, 84, 64, 110, false, .subtitles),
+            (ColumnID.status, 136, 96, 180, false, .status),
+            (ColumnID.progress, 156, 130, 220, false, .progress),
+        ]
+
+        for (colID, width, minW, maxW, flexible, sortKey) in columns {
+            let col = NSTableColumn(identifier: colID)
+            col.width = width
+            col.minWidth = minW
+            if let maxW { col.maxWidth = maxW }
+            col.resizingMask = flexible ? [.autoresizingMask, .userResizingMask] : [.userResizingMask]
+            if colID == ColumnID.check {
+                col.headerCell = checkHeaderCell
+                col.resizingMask = []
+            } else if let sortKey {
+                col.sortDescriptorPrototype = NSSortDescriptor(key: sortKey.rawValue, ascending: true)
+            }
+            tableView.addTableColumn(col)
+        }
+
+        checkColumnIndex = tableView.column(withIdentifier: ColumnID.check)
+        statusColumnIndex = tableView.column(withIdentifier: ColumnID.status)
+        progressColumnIndex = tableView.column(withIdentifier: ColumnID.progress)
+        metadataColumnIndexes = IndexSet([
+            tableView.column(withIdentifier: ColumnID.size),
+            tableView.column(withIdentifier: ColumnID.version),
+            tableView.column(withIdentifier: ColumnID.key),
+            tableView.column(withIdentifier: ColumnID.subtitles),
+        ].filter { $0 >= 0 })
+
+        scrollView.documentView = tableView
+        view.addSubview(scrollView)
+
+        NSLayoutConstraint.activate([
+            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: view.topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+    }
+
+    private func configureEmptyState() {
+        let symbol = NSImageView()
+        symbol.image = NSImage(systemSymbolName: "film.stack", accessibilityDescription: nil)
+        symbol.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 38, weight: .light)
+        symbol.contentTintColor = .tertiaryLabelColor
+
+        emptyTitleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
+        emptyTitleLabel.textColor = .secondaryLabelColor
+        emptyTitleLabel.alignment = .center
+
+        emptyHintLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        emptyHintLabel.textColor = .tertiaryLabelColor
+        emptyHintLabel.alignment = .center
+        emptyHintLabel.maximumNumberOfLines = 2
+
+        emptyStateView.translatesAutoresizingMaskIntoConstraints = false
+        emptyStateView.orientation = .vertical
+        emptyStateView.alignment = .centerX
+        emptyStateView.spacing = 8
+        emptyStateView.addArrangedSubview(symbol)
+        emptyStateView.addArrangedSubview(emptyTitleLabel)
+        emptyStateView.addArrangedSubview(emptyHintLabel)
+        view.addSubview(emptyStateView)
+
+        NSLayoutConstraint.activate([
+            emptyStateView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            emptyStateView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            emptyStateView.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
+        ])
+    }
+
+    private func bindStore() {
+        observerIDs.append(store.observeQueue { [weak self] in
+            self?.reloadFullTablePreservingSelection()
+        })
+
+        observerIDs.append(store.observeProgress { [weak self] itemID, fraction, status, stage in
+            self?.applyInPlaceProgressUpdate(itemID: itemID, fraction: fraction, status: status, stage: stage)
+        })
+
+        observerIDs.append(store.observeProbeRows { [weak self] ids in
+            self?.enqueueProbeCoalescedUpdate(ids: ids)
+        })
+
+        observerIDs.append(store.observeLocale { [weak self] _ in
+            self?.reapplyLocalization()
+            self?.reloadFullTablePreservingSelection()
+        })
+
+        observerIDs.append(store.observeRunState { [weak self] in
+            self?.refreshCheckboxEnabledStates()
+        })
+    }
+
+    // MARK: - Localization
+
+    public func reapplyLocalization() {
+        let loc = store.localization
+        setColumnTitle(ColumnID.name, loc.gui("COLUMN_NAME"))
+        setColumnTitle(ColumnID.size, loc.gui("COLUMN_SIZE"))
+        setColumnTitle(ColumnID.version, loc.gui("COLUMN_VERSION"))
+        setColumnTitle(ColumnID.key, loc.gui("COLUMN_KEY"))
+        setColumnTitle(ColumnID.subtitles, loc.gui("COLUMN_SUBTITLES"))
+        setColumnTitle(ColumnID.status, loc.gui("COLUMN_STATUS"))
+        setColumnTitle(ColumnID.progress, loc.gui("COLUMN_PROGRESS"))
+
+        emptyTitleLabel.stringValue = loc.gui("EMPTY_QUEUE_TITLE")
+        emptyHintLabel.stringValue = loc.gui("EMPTY_QUEUE_HINT")
+        tableView.headerView?.needsDisplay = true
+    }
+
+    private func setColumnTitle(_ id: NSUserInterfaceItemIdentifier, _ title: String) {
+        let idx = tableView.column(withIdentifier: id)
+        if idx >= 0 {
+            tableView.tableColumns[idx].title = title
+        }
+    }
+
+    // MARK: - Fast In-Place & Coalesced Table Updates
+
+    private func rebuildVisibleRowIndexMap() {
+        visibleRowByID.removeAll(keepingCapacity: true)
+        for (index, item) in store.visibleItems.enumerated() {
+            visibleRowByID[item.id] = index
+        }
+    }
+
+    private func reloadFullTablePreservingSelection() {
+        rebuildVisibleRowIndexMap()
+        checkHeaderCell.checkState = store.visibleCheckedHeaderState
+        emptyStateView.isHidden = !store.visibleItems.isEmpty
+
+        isSyncingSelection = true
+        tableView.reloadData()
+        var targetIndexes = IndexSet()
+        for id in store.selectedItemIDs {
+            if let row = visibleRowByID[id] {
+                targetIndexes.insert(row)
+            }
+        }
+        tableView.selectRowIndexes(targetIndexes, byExtendingSelection: false)
+        isSyncingSelection = false
+        tableView.headerView?.needsDisplay = true
+    }
+
+    /// O(1) in-place update on `ProgressCellView` & `StatusCellView` — ZERO `reloadData()`!
+    private func applyInPlaceProgressUpdate(
+        itemID: UUID,
+        fraction: Double,
+        status: JobStatus,
+        stage: String?
+    ) {
+        guard let row = visibleRowByID[itemID],
+              row < store.visibleItems.count else { return }
+        let item = store.visibleItems[row]
+
+        if let progressCell = tableView.view(atColumn: progressColumnIndex, row: row, makeIfNecessary: false) as? ProgressCellView {
+            progressCell.configure(
+                itemID: itemID,
+                fraction: fraction,
+                status: status,
+                hasProgress: item.hasProgress
+            )
+        }
+        if let statusCell = tableView.view(atColumn: statusColumnIndex, row: row, makeIfNecessary: false) as? StatusCellView {
+            statusCell.configure(
+                status: status,
+                stage: stage,
+                detail: item.detail,
+                localization: store.localization
+            )
+        }
+    }
+
+    /// 33ms coalesced batch reload for `--probe` bursts across 400–1,000+ rows.
+    private func enqueueProbeCoalescedUpdate(ids: Set<UUID>) {
+        pendingProbeIDs.formUnion(ids)
+        guard probeFlushTask == nil else { return }
+        probeFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(33))
+            guard !Task.isCancelled else { return }
+            self?.flushCoalescedProbeUpdates()
+        }
+    }
+
+    private func flushCoalescedProbeUpdates() {
+        probeFlushTask?.cancel()
+        probeFlushTask = nil
+        let ids = pendingProbeIDs
+        pendingProbeIDs.removeAll(keepingCapacity: true)
+        guard !ids.isEmpty else { return }
+
+        rebuildVisibleRowIndexMap()
+        var rows = IndexSet()
+        for id in ids {
+            if let row = visibleRowByID[id] {
+                rows.insert(row)
+            }
+        }
+        guard !rows.isEmpty else { return }
+        tableView.reloadData(forRowIndexes: rows, columnIndexes: metadataColumnIndexes)
+    }
+
+    private func refreshCheckboxEnabledStates() {
+        let visibleRange = tableView.rows(in: tableView.visibleRect)
+        guard visibleRange.length > 0 else { return }
+        let upper = min(visibleRange.location + visibleRange.length, store.visibleItems.count)
+        for row in visibleRange.location..<upper {
+            if let cell = tableView.view(atColumn: checkColumnIndex, row: row, makeIfNecessary: false) as? CheckboxCellView {
+                let item = store.visibleItems[row]
+                cell.configure(itemID: item.id, isChecked: item.isChecked, isEnabled: !store.isRunningJobs)
+            }
+        }
+    }
+
+    // MARK: - NSTableViewDataSource
+
+    public func numberOfRows(in tableView: NSTableView) -> Int {
+        store.visibleItems.count
+    }
+
+    public func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
+        guard let descriptor = tableView.sortDescriptors.first,
+              let keyName = descriptor.key,
+              let sortKey = QueueSortKey(rawValue: keyName) else { return }
+        store.setSort(key: sortKey, ascending: descriptor.ascending)
+    }
+
+    // MARK: - NSTableViewDelegate
+
+    public func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
+        if tableColumn.identifier == ColumnID.check {
+            guard !store.isRunningJobs else { return }
+            store.toggleAllVisibleChecked()
+        }
+    }
+
+    public func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !isSyncingSelection else { return }
+        let items = store.visibleItems
+        var ids = Set<UUID>()
+        for idx in tableView.selectedRowIndexes where idx >= 0 && idx < items.count {
+            ids.insert(items[idx].id)
+        }
+        // Strictly updates Inspector focus ONLY — never touches item.isChecked!
+        store.setSelectedItemIDs(ids)
+    }
+
+    public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard let colID = tableColumn?.identifier,
+              row >= 0, row < store.visibleItems.count else { return nil }
+        let item = store.visibleItems[row]
+
+        switch colID {
+        case ColumnID.check:
+            let cell = (tableView.makeView(withIdentifier: CheckboxCellView.identifier, owner: self) as? CheckboxCellView)
+                ?? CheckboxCellView()
+            cell.configure(itemID: item.id, isChecked: item.isChecked, isEnabled: !store.isRunningJobs)
+            cell.onToggle = { [weak self] id, isChecked, shiftHeld in
+                self?.store.setChecked(isChecked, forItemID: id, extendRange: shiftHeld)
+            }
+            return cell
+
+        case ColumnID.name:
+            let cell = (tableView.makeView(withIdentifier: NameCellView.identifier, owner: self) as? NameCellView)
+                ?? NameCellView()
+            cell.configure(item: item)
+            return cell
+
+        case ColumnID.size:
+            let cell = (tableView.makeView(withIdentifier: MonospaceTextCellView.sizeIdentifier, owner: self) as? MonospaceTextCellView)
+                ?? MonospaceTextCellView(identifier: MonospaceTextCellView.sizeIdentifier, alignment: .right)
+            cell.configure(text: CharlotteFormatters.formatSize(item.sizeBytes))
+            return cell
+
+        case ColumnID.version:
+            let cell = (tableView.makeView(withIdentifier: MonospaceTextCellView.versionIdentifier, owner: self) as? MonospaceTextCellView)
+                ?? MonospaceTextCellView(identifier: MonospaceTextCellView.versionIdentifier, alignment: .left)
+            let versionText: String
+            if let v = item.version, !v.isEmpty {
+                versionText = v
+            } else {
+                versionText = item.isProbed ? "?" : ""
+            }
+            cell.configure(text: versionText)
+            return cell
+
+        case ColumnID.key:
+            let cell = (tableView.makeView(withIdentifier: KeyCellView.identifier, owner: self) as? KeyCellView)
+                ?? KeyCellView()
+            cell.configure(item: item, localization: store.localization)
+            return cell
+
+        case ColumnID.subtitles:
+            let cell = (tableView.makeView(withIdentifier: SubtitlesCellView.identifier, owner: self) as? SubtitlesCellView)
+                ?? SubtitlesCellView()
+            cell.configure(item: item, localization: store.localization)
+            return cell
+
+        case ColumnID.status:
+            let cell = (tableView.makeView(withIdentifier: StatusCellView.identifier, owner: self) as? StatusCellView)
+                ?? StatusCellView()
+            cell.configure(
+                status: item.status,
+                stage: item.stage,
+                detail: item.detail,
+                localization: store.localization
+            )
+            return cell
+
+        case ColumnID.progress:
+            let cell = (tableView.makeView(withIdentifier: ProgressCellView.identifier, owner: self) as? ProgressCellView)
+                ?? ProgressCellView()
+            cell.configure(
+                itemID: item.id,
+                fraction: item.progress,
+                status: item.status,
+                hasProgress: item.hasProgress
+            )
+            return cell
+
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - Context Menu & Keyboard Actions
+
+    private func toggleCheckedForSelectedRows() {
+        guard !store.isRunningJobs, !store.selectedItemIDs.isEmpty else { return }
+        store.toggleChecked(forItemIDs: store.selectedItemIDs)
+    }
+
+    private func removeSelectedRows() {
+        guard store.canRunEngine, !store.selectedItemIDs.isEmpty else { return }
+        store.removeItems(withIDs: store.selectedItemIDs)
+    }
+
+    private func resolveContextTargets(forClickedRow row: Int) -> [QueueItem] {
+        let items = store.visibleItems
+        if row >= 0, row < items.count {
+            if tableView.selectedRowIndexes.contains(row) {
+                return tableView.selectedRowIndexes.compactMap { $0 < items.count ? items[$0] : nil }
+            }
+            return [items[row]]
+        }
+        return store.selectedItems
+    }
+
+    private func buildContextMenu(forClickedRow row: Int) -> NSMenu? {
+        let targets = resolveContextTargets(forClickedRow: row)
+        guard !targets.isEmpty else { return nil }
+
+        let loc = store.localization
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        // Batch check / uncheck (independent of selection)
+        let anyUnchecked = targets.contains { !$0.isChecked }
+        let checkItem = makeActionItem(
+            title: anyUnchecked ? "Check for Batch" : "Uncheck from Batch",
+            symbol: anyUnchecked ? "checkmark.square" : "square",
+            enabled: !store.isRunningJobs
+        ) { [weak self] in
+            guard let self else { return }
+            for target in targets {
+                self.store.setChecked(anyUnchecked, forItemID: target.id)
+            }
+        }
+        menu.addItem(checkItem)
+
+        let uncheckAllItem = makeActionItem(
+            title: loc.gui("UNCHECK_ALL"),
+            symbol: "minus.square",
+            enabled: !store.isRunningJobs && !store.checkedItems.isEmpty
+        ) { [weak self] in
+            self?.store.uncheckAll()
+        }
+        menu.addItem(uncheckAllItem)
+
+        menu.addItem(.separator())
+
+        // Convert single/target items immediately
+        let runTitle = targets.count == 1 ? "\(loc.gui("START")) (\(targets[0].fileName))" : "\(loc.gui("START")) (\(targets.count))"
+        menu.addItem(makeActionItem(
+            title: runTitle,
+            symbol: "play.fill",
+            enabled: store.canRunEngine
+        ) { [weak self] in
+            self?.store.startConversion(items: targets)
+        })
+
+        // v3.0.2 NotEncoded explicit Re-encode (Overwrite) action
+        let notEncodedTargets = targets.filter { $0.status == .notEncoded }
+        if !notEncodedTargets.isEmpty {
+            let reencodeItem = makeActionItem(
+                title: "Re-encode (Overwrite)",
+                symbol: "arrow.trianglehead.2.clockwise.rotate.90",
+                enabled: store.canRunEngine
+            ) { [weak self] in
+                self?.store.reencodeOverwrite(items: notEncodedTargets)
+            }
+            reencodeItem.preferredImageVisibility = .visible
+            menu.addItem(reencodeItem)
+        }
+
+        menu.addItem(.separator())
+
+        // Key actions
+        menu.addItem(makeActionItem(
+            title: loc.gui("RECOVER_KEY"),
+            symbol: "key.viewfinder",
+            enabled: store.canRunEngine && targets.contains { !$0.streamCipher }
+        ) { [weak self] in
+            self?.store.recoverKeys(for: targets)
+        })
+
+        let singleTarget = targets.count == 1 ? targets[0] : nil
+        menu.addItem(makeActionItem(
+            title: loc.gui("SET_KEY_MANUALLY"),
+            symbol: "key",
+            enabled: store.canRunEngine && singleTarget != nil
+        ) { [weak self] in
+            if let singleTarget {
+                self?.onRequestManualKey?(singleTarget)
+            }
+        })
+
+        menu.addItem(makeActionItem(
+            title: loc.gui("COPY_VIDEO_KEY"),
+            symbol: "doc.on.doc",
+            enabled: singleTarget?.videoKey != nil
+        ) {
+            if let key = singleTarget?.videoKey {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(key, forType: .string)
+            }
+        })
+
+        menu.addItem(makeActionItem(
+            title: loc.gui("RETRY_FAILED"),
+            symbol: "arrow.clockwise",
+            enabled: store.canRunEngine && !store.failedItems.isEmpty
+        ) { [weak self] in
+            self?.store.retryFailed()
+        })
+
+        menu.addItem(.separator())
+
+        // Reveal / Open Output
+        if let singleTarget, singleTarget.outputPath != nil {
+            menu.addItem(makeActionItem(
+                title: "Reveal Output in Finder",
+                symbol: "folder",
+                enabled: true
+            ) { [weak self] in
+                self?.onRequestRevealOutput?(singleTarget)
+            })
+        } else {
+            menu.addItem(makeActionItem(
+                title: loc.gui("OPEN_OUTPUT_FOLDER"),
+                symbol: "folder",
+                enabled: true
+            ) { [weak self] in
+                self?.onRequestOpenOutputFolder?()
+            })
+        }
+
+        if let singleTarget {
+            menu.addItem(makeActionItem(
+                title: "Reveal Source in Finder",
+                symbol: "doc.viewfinder",
+                enabled: FileManager.default.fileExists(atPath: singleTarget.url.path)
+            ) {
+                NSWorkspace.shared.activateFileViewerSelecting([singleTarget.url])
+            })
+        }
+
+        menu.addItem(.separator())
+
+        menu.addItem(makeActionItem(
+            title: loc.gui("REMOVE_FROM_QUEUE"),
+            symbol: "trash",
+            enabled: store.canRunEngine
+        ) { [weak self] in
+            self?.store.removeItems(withIDs: Set(targets.map(\.id)))
+        })
+
+        return menu
+    }
+
+    private func makeActionItem(
+        title: String,
+        symbol: String,
+        enabled: Bool,
+        handler: @escaping @MainActor () -> Void
+    ) -> NSMenuItem {
+        let closureTarget = MenuClosureTarget(handler: handler)
+        let item = NSMenuItem(
+            title: title,
+            action: #selector(MenuClosureTarget.invoke),
+            keyEquivalent: ""
+        )
+        item.target = closureTarget
+        item.representedObject = closureTarget
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        item.isEnabled = enabled
+        return item
+    }
+}
+
+/// Retains a `@MainActor` closure on an `NSMenuItem`'s `representedObject`.
+@MainActor
+public final class MenuClosureTarget: NSObject {
+    private let handler: @MainActor () -> Void
+
+    public init(handler: @escaping @MainActor () -> Void) {
+        self.handler = handler
+    }
+
+    @objc public func invoke() {
+        handler()
+    }
+}

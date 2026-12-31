@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Base build & signing configuration for Charlotte for macOS (arm64, macOS 27.0+).
+//
+// Defaults to ad-hoc Hardened Runtime signing so contributors can build locally
+// without an Apple Developer account. Copy Config/LocalSigning.xcconfig.example
+// to gitignored Config/LocalSigning.xcconfig (or root LocalSigning.xcconfig) for
+// Developer ID signing and Apple Notarization.
+
+ARCHS = arm64
+ONLY_ACTIVE_ARCH = YES
+MACOSX_DEPLOYMENT_TARGET = 27.0
+SWIFT_VERSION = 6.0
+SWIFT_STRICT_CONCURRENCY = complete
+ENABLE_HARDENED_RUNTIME = YES
+ENABLE_DEBUG_DYLIB = NO
+DEAD_CODE_STRIPPING = YES
+
+CODE_SIGN_STYLE = Manual
+DEVELOPMENT_TEAM =
+CODE_SIGN_IDENTITY = -
+AD_HOC_CODE_SIGNING_ALLOWED = YES
+OTHER_CODE_SIGN_FLAGS = --timestamp=none
+
+#include? "../../Config/LocalSigning.xcconfig"
+#include? "../../LocalSigning.xcconfig"
