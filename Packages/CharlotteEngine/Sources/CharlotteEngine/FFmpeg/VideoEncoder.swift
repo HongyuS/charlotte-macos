@@ -5,8 +5,13 @@ import Foundation
 import os
 
 /// Constructs FFmpeg video encoding arguments (`libx265` 10-bit default + optional macOS 27 VideoToolbox)
-/// and streams YUV4MPEG2 frames from a ``VideoFrameProcessing`` pipeline into FFmpeg.
+/// and streams YUV4MPEG2 frames from a ``VideoFrameProcessing`` pipeline into FFmpeg via a bounded
+/// asynchronous frame queue so GPU/decode and CPU encoding overlap concurrently.
 public struct VideoEncoder: Sendable {
+    /// Bounded frame queue depth decoupling frame production from FFmpeg stdin writes
+    /// (~100 MB cap at 4K 10-bit YUV420P10, ~25 MB at 1080p).
+    public static let defaultFrameQueueCapacity: Int = 4
+
     public let ffmpegRunner: FFmpegRunner
 
     public init(ffmpegRunner: FFmpegRunner) {
@@ -102,13 +107,20 @@ public struct VideoEncoder: Sendable {
         }
     }
 
+    private enum PipeChunk: Sendable {
+        case header(Data)
+        case frame(Data)
+    }
+
     /// Streams raw YUV frames from `processor` into `ffmpeg -f yuv4mpegpipe -i pipe:0 <muxArgs>`
+    /// across a bounded FIFO frame channel (`capacity: 4`) drained by a dedicated writer thread,
     /// while concurrently draining stderr for progress/log events.
     public func encodeWithProcessor(
         request: VideoProcessingRequest,
         processor: any VideoFrameProcessing,
         muxArguments: [String],
         ffmpegURL: URL? = nil,
+        frameQueueCapacity: Int = VideoEncoder.defaultFrameQueueCapacity,
         onStageStart: (@Sendable (_ totalFrames: Int64) -> Void)? = nil,
         onProgress: (@Sendable (_ currentFrame: Int64, _ totalFrames: Int64) -> Void)? = nil,
         onLog: (@Sendable (LogLevel, String) -> Void)? = nil
@@ -136,24 +148,74 @@ public struct VideoEncoder: Sendable {
         )
         let grace = ffmpegRunner.terminationGracePeriod
         let totalFramesBox = OSAllocatedUnfairLock<Int64>(initialState: 0)
-        let stderrTask = Task.detached(priority: .userInitiated) { () -> String in
-            let data = process.drainStderr { line in
-                switch FFmpegStderrParser.parse(line: line) {
-                case .progress(let update):
-                    if let frame = update.frame {
-                        let total = totalFramesBox.withLock { $0 }
-                        onProgress?(frame, total)
+
+        // Drain stderr on a dedicated GCD thread so Swift's cooperative pool is never blocked.
+        let stderrTask = Task<String, Never>(priority: .userInitiated) {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let data = process.drainStderr { line in
+                        switch FFmpegStderrParser.parse(line: line) {
+                        case .progress(let update):
+                            if let frame = update.frame {
+                                let total = totalFramesBox.withLock { $0 }
+                                onProgress?(frame, total)
+                            }
+                        case .log(let level, let message):
+                            onLog?(level, message)
+                        case .progressMetadata, .empty:
+                            break
+                        }
                     }
-                case .log(let level, let message):
-                    onLog?(level, message)
-                case .progressMetadata, .empty:
-                    break
+                    continuation.resume(returning: String(decoding: data, as: UTF8.self))
                 }
             }
-            return String(decoding: data, as: UTF8.self)
         }
 
+        let frameChannel = BoundedAsyncChannel<PipeChunk>(capacity: max(1, frameQueueCapacity))
+        let writerPipeError = OSAllocatedUnfairLock<(any Error)?>(initialState: nil)
+        let forcingTermination = OSAllocatedUnfairLock<Bool>(initialState: false)
         let frameMarker = Data("FRAME\n".utf8)
+
+        // Dedicated GCD writer thread drains the bounded channel into FFmpeg's stdin pipe so
+        // frame production (decode + GPU) overlaps concurrently with multi-core libx265 encoding.
+        let writerTask = Task<Void, Never>(priority: .userInitiated) {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer {
+                        process.closeStdin()
+                        continuation.resume()
+                    }
+                    do {
+                        while let chunk = try frameChannel.receiveBlocking() {
+                            do {
+                                switch chunk {
+                                case .header(let headerData):
+                                    try process.writeStdin(headerData)
+                                case .frame(let planarYUV):
+                                    try process.writeStdin(frameMarker)
+                                    try process.writeStdin(planarYUV)
+                                }
+                            } catch {
+                                // FFmpeg exited early or closed stdin (EPIPE): record writer pipe failure
+                                // (unless we already initiated forced termination) and fail the channel
+                                // immediately so the producer aborts without hanging.
+                                if !forcingTermination.withLock({ $0 }) {
+                                    writerPipeError.withLock { existing in
+                                        if existing == nil { existing = error }
+                                    }
+                                }
+                                frameChannel.fail(error)
+                                return
+                            }
+                        }
+                    } catch {
+                        // Producer failed or task was cancelled: exit writer cleanly.
+                        return
+                    }
+                }
+            }
+        }
+
         do {
             try await withTaskCancellationHandler {
                 try await processor.processVideo(
@@ -162,29 +224,59 @@ public struct VideoEncoder: Sendable {
                     onHeader: { info in
                         totalFramesBox.withLock { $0 = Int64(info.frameCount) }
                         onStageStart?(Int64(info.frameCount))
-                        try process.writeStdin(info.y4mHeader)
+                        try await frameChannel.send(.header(info.y4mHeader))
                     },
                     onFrame: { _, planarYUV in
                         try Task.checkCancellation()
-                        try process.writeStdin(frameMarker)
-                        try process.writeStdin(planarYUV)
+                        try await frameChannel.send(.frame(planarYUV))
                     }
                 )
-                process.closeStdin()
+                frameChannel.finish()
             } onCancel: {
+                forcingTermination.withLock { $0 = true }
+                frameChannel.cancel()
                 DispatchQueue.global(qos: .userInitiated).async {
                     _ = process.terminateAndReap(gracePeriod: grace)
                 }
             }
         } catch {
-            _ = process.terminateAndReap(gracePeriod: grace)
-            _ = await stderrTask.value
+            // Snapshot whether FFmpeg itself triggered EPIPE BEFORE we force-terminate it.
+            let pipeFailedBeforeCatch = writerPipeError.withLock { $0 != nil }
+            forcingTermination.withLock { $0 = true }
+            frameChannel.fail(error)
+            // Terminate and reap ffmpeg FIRST so any writerTask blocked in writeStdin unblocks
+            // immediately instead of deadlocking when the producer fails on a full pipe.
+            let exitCode = await Self.terminateOffPool(process, gracePeriod: grace)
+            await writerTask.value
+            let stderrText = await stderrTask.value
+
+            if Task.isCancelled || error is CancellationError {
+                throw CancellationError()
+            }
+            // If the failure originated from FFmpeg crashing/closing stdin (EPIPE), surface
+            // FFmpeg's real exit code and stderr rather than a raw POSIX EPIPE error.
+            if pipeFailedBeforeCatch && exitCode != 0 {
+                throw EngineError.ffmpegFailed(
+                    context: "Video encoding failed",
+                    exitCode: exitCode,
+                    stderr: stderrText.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+            }
             throw error
         }
 
-        let exitCode = await Task.detached(priority: .userInitiated) {
-            process.waitUntilExit()
-        }.value
+        // Wait for writer to drain remaining <= frameQueueCapacity buffered frames and close stdin,
+        // handling late cancellation cleanly while FFmpeg finishes flushing.
+        let exitCode: Int32 = await withTaskCancellationHandler {
+            await writerTask.value
+            return await Self.waitForExitOffPool(process)
+        } onCancel: {
+            forcingTermination.withLock { $0 = true }
+            frameChannel.cancel()
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = process.terminateAndReap(gracePeriod: grace)
+            }
+        }
         let stderrText = await stderrTask.value
 
         if Task.isCancelled {
@@ -196,6 +288,9 @@ public struct VideoEncoder: Sendable {
                 exitCode: exitCode,
                 stderr: stderrText.trimmingCharacters(in: .whitespacesAndNewlines)
             )
+        }
+        if let pipeError = writerPipeError.withLock({ $0 }) {
+            throw pipeError
         }
     }
 
@@ -245,6 +340,24 @@ public struct VideoEncoder: Sendable {
                 exitCode: result.exitCode,
                 stderr: result.stderrText.trimmingCharacters(in: .whitespacesAndNewlines)
             )
+        }
+    }
+
+    // MARK: - Off-Cooperative-Pool Process Wait/Terminate Helpers
+
+    private static func waitForExitOffPool(_ process: ManagedChildProcess) async -> Int32 {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: process.waitUntilExit())
+            }
+        }
+    }
+
+    private static func terminateOffPool(_ process: ManagedChildProcess, gracePeriod: TimeInterval) async -> Int32 {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: process.terminateAndReap(gracePeriod: gracePeriod))
+            }
         }
     }
 }

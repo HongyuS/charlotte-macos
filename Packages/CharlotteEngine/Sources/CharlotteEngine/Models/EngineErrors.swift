@@ -14,6 +14,7 @@ public enum EngineError: Error, Sendable, Equatable, LocalizedError {
     case fontSubsettingFailed(String)
     case gpuProcessorUnavailable(reason: String)
     case encoderUnavailable(encoder: String, reason: String)
+    case videoToolboxFailed(String)
     case cardError(String)
     case invalidInput(String)
     case skippedOnRequest
@@ -44,6 +45,8 @@ public enum EngineError: Error, Sendable, Equatable, LocalizedError {
             "Video processing pipeline unavailable: \(reason)"
         case .encoderUnavailable(let encoder, let reason):
             "Encoder '\(encoder)' is unavailable: \(reason)"
+        case .videoToolboxFailed(let detail):
+            "VideoToolbox hardware encoding failed: \(detail)"
         case .cardError(let detail):
             "Animated name card failed: \(detail)"
         case .invalidInput(let detail):

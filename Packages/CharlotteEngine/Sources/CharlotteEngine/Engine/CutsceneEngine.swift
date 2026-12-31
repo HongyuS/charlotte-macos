@@ -1092,20 +1092,88 @@ public actor CutsceneEngine {
             let throttler = ProgressThrottler()
             let needsFrameProcessor = options.applyRestoration || options.upscaleHeight != nil || cardJob != nil
 
-            if needsFrameProcessor {
+            if options.encoderMode == .videoToolboxFast {
+                let effectiveProcessor: any VideoFrameProcessing
+                let request: VideoProcessingRequest
+                if needsFrameProcessor {
+                    guard let processor = videoProcessor else {
+                        throw EngineError.gpuProcessorUnavailable(
+                            reason: "No VideoFrameProcessing backend is registered for restoration/upscaling."
+                        )
+                    }
+                    if let videoFilter {
+                        effectiveProcessor = FFmpegSubtitleFilterProcessor(
+                            upstream: processor,
+                            videoFilter: videoFilter,
+                            ffmpegRunner: ffmpegRunner
+                        )
+                    } else {
+                        effectiveProcessor = processor
+                    }
+                    request = VideoProcessingRequest(
+                        sourceVideoURL: videoURL,
+                        applyRestoration: options.applyRestoration || cardJob != nil,
+                        upscaleHeight: options.upscaleHeight,
+                        upscalePrecision: options.upscalePrecision,
+                        frameRange: nil,
+                        cardOverlay: cardJob
+                    )
+                } else if let videoFilter {
+                    effectiveProcessor = FFmpegHardSubFrameProcessor(
+                        videoFilter: videoFilter,
+                        ffmpegRunner: ffmpegRunner
+                    )
+                    request = VideoProcessingRequest(
+                        sourceVideoURL: videoURL,
+                        applyRestoration: false,
+                        upscaleHeight: nil,
+                        upscalePrecision: options.upscalePrecision,
+                        frameRange: nil,
+                        cardOverlay: nil
+                    )
+                } else {
+                    throw EngineError.videoToolboxFailed(
+                        "VideoToolbox encode requested without restoration, upscaling, or subtitle burn-in."
+                    )
+                }
+
+                let stageStarted = OSAllocatedUnfairLock<Bool>(initialState: false)
+                defer {
+                    if stageStarted.withLock({ $0 }) {
+                        onEvent?(.stageEnd(stage: EngineStage.ffmpeg.rawValue))
+                    }
+                }
+                let vtEncoder = VideoToolboxEncoder(ffmpegRunner: ffmpegRunner)
+                try await vtEncoder.encodeWithProcessor(
+                    request: request,
+                    processor: effectiveProcessor,
+                    crf: options.effectiveCRF,
+                    partialOutputURL: partialMKV,
+                    audioURLs: audioURLs,
+                    subtitleURLs: softSubtitles,
+                    fontURLs: fontSubsets,
+                    defaultAudio: options.defaultAudio,
+                    defaultSubtitle: options.defaultSubtitle,
+                    supportsTimestampScale: supportsTimestampScale,
+                    ffmpegURL: resolvedFFmpeg,
+                    onStageStart: { total in
+                        stageStarted.withLock { $0 = true }
+                        onEvent?(.stageStart(stage: EngineStage.ffmpeg.rawValue, total: total, unit: "frames"))
+                    },
+                    onProgress: { current, total in
+                        if throttler.shouldEmit(current: current, total: total) {
+                            onEvent?(.progress(stage: EngineStage.ffmpeg.rawValue, current: current, total: total))
+                        }
+                    },
+                    onLog: { level, message in
+                        onEvent?(.log(level: level, message: message))
+                    }
+                )
+            } else if needsFrameProcessor {
                 guard let processor = videoProcessor else {
                     throw EngineError.gpuProcessorUnavailable(
                         reason: "No VideoFrameProcessing backend is registered for restoration/upscaling."
                     )
-                }
-                if options.encoderMode == .videoToolboxFast {
-                    let hasVT = try await ffmpegRunner.supportsEncoder("hevc_videotoolbox", ffmpegURL: resolvedFFmpeg)
-                    guard hasVT else {
-                        throw EngineError.encoderUnavailable(
-                            encoder: "hevc_videotoolbox",
-                            reason: "The configured ffmpeg binary does not include hevc_videotoolbox; use libx265 or a native VideoToolbox encoder backend."
-                        )
-                    }
                 }
                 let request = VideoProcessingRequest(
                     sourceVideoURL: videoURL,
@@ -1140,15 +1208,6 @@ public actor CutsceneEngine {
                     }
                 )
             } else {
-                if options.encoderMode == .videoToolboxFast {
-                    let hasVT = try await ffmpegRunner.supportsEncoder("hevc_videotoolbox", ffmpegURL: resolvedFFmpeg)
-                    guard hasVT else {
-                        throw EngineError.encoderUnavailable(
-                            encoder: "hevc_videotoolbox",
-                            reason: "The configured ffmpeg binary does not include hevc_videotoolbox; use libx265 or a native VideoToolbox encoder backend."
-                        )
-                    }
-                }
                 let totalFrames = Int64((try? IVFContainer(contentsOf: videoURL).packets.count) ?? 0)
                 onEvent?(.stageStart(stage: EngineStage.ffmpeg.rawValue, total: totalFrames, unit: "frames"))
                 defer { onEvent?(.stageEnd(stage: EngineStage.ffmpeg.rawValue)) }

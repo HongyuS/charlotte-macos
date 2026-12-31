@@ -3,6 +3,7 @@
 import CharlotteGPU
 import CharlotteMedia
 import Foundation
+import os
 
 /// Resolves the MIT-licensed `ArtCNN_R8F64.onnx` model weights for both `Charlotte.app`
 /// and standalone/embedded `charlotte-cli` invocations.
@@ -143,11 +144,41 @@ public struct ArtCNNModelLocator: Sendable {
 /// and headless `charlotte-cli`.
 ///
 /// Bridges `CharlotteEngine` to `CharlotteGPU` (`MetalRestorationPipeline`, `ArtCNNUpscaler`
-/// via `MPSGraph`, `ChromaPreservingYUVConverter`) plus `libcharlotte_cards.a` name-card compositing.
+/// via `MPSGraph`, `ChromaPreservingYUVConverter`) plus `libcharlotte_cards.a` name-card compositing
+/// across a bounded 4-stage concurrent pipeline:
+/// 1. **Decode stage** (`cap = 3`): dedicated thread decoding raw 8-bit YUV420 frames ahead of GPU.
+/// 2. **GPU stage** (`cap = 3`): dedicated thread running zero-copy single-command-buffer
+///    `restoreRawYUV420P8ToGPUBuffers(waitUntilCompleted: false)` -> `upscaleGPUPhase`.
+/// 3. **Post / Dither / Card stage**: dedicated post queue running fast `UnsafePointer`
+///    `finishDitherToContiguousYUV420P10` (overlapping Frame N CPU dither with Frame N+1 GPU
+///    `MPSGraph`) plus optional Rust animated name-card compositing at target resolution.
+/// 4. **Encoder stage**: downstream `VideoEncoder` (`libx265`, `cap = 4`) or native macOS 27
+///    `VideoToolboxEncoder` (`cap = 4`).
 ///
-/// Pipeline stage ordering matches upstream `stages/encode.py` verbatim:
+/// Stage ordering matches upstream `stages/encode.py` verbatim with zero quality regression:
 /// `VP9 Decode -> Metal Restoration (source res) -> ArtCNN Upscale (target res) -> Animated Name Card Bake (target res) -> YUV420P10`
 public final class CharlotteGPUVideoProcessor: VideoFrameProcessing, Sendable {
+    private static let decodeQueueCapacity: Int = 3
+    private static let gpuToPostQueueCapacity: Int = 3
+
+    private struct DecodedFrame: Sendable {
+        let frameIndex: Int
+        let emittedIndex: Int
+        let rawYUV420P8: Data
+    }
+
+    private enum GPUStagePayload: Sendable {
+        case artCNN(ArtCNNGPUOutput)
+        case restored(RestoredGPUBuffers)
+        case yuv10Frame(YUV420Frame)
+    }
+
+    private struct GPUStageItem: Sendable {
+        let frameIndex: Int
+        let emittedIndex: Int
+        let payload: GPUStagePayload
+    }
+
     private let gpuContext: GPUContext
     private let modelURL: URL?
     private let ffmpegRunner: FFmpegRunner
@@ -301,8 +332,16 @@ public final class CharlotteGPUVideoProcessor: VideoFrameProcessing, Sendable {
             captureStderr: true
         )
         let grace = ffmpegRunner.terminationGracePeriod
-        let stderrTask = Task.detached(priority: .userInitiated) {
-            String(decoding: decoder.drainStderr(), as: UTF8.self)
+
+        // Drain decoder stderr on a dedicated GCD thread so Stage 1 can join synchronously without
+        // blocking Swift's cooperative concurrency pool.
+        let stderrGroup = DispatchGroup()
+        let stderrBox = OSAllocatedUnfairLock<String>(initialState: "")
+        stderrGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let text = String(decoding: decoder.drainStderr(), as: UTF8.self)
+            stderrBox.withLock { $0 = text }
+            stderrGroup.leave()
         }
 
         let yBytes = srcWidth * srcHeight
@@ -310,74 +349,221 @@ public final class CharlotteGPUVideoProcessor: VideoFrameProcessing, Sendable {
         let frameByteCount = yBytes + 2 * uvBytes
         let burnsForCancel = cardBurns
 
+        let decodeChannel = BoundedAsyncChannel<DecodedFrame>(capacity: Self.decodeQueueCapacity)
+        let gpuToPostChannel = BoundedAsyncChannel<GPUStageItem>(capacity: Self.gpuToPostQueueCapacity)
+        let cancelFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+        let decodeQueue = DispatchQueue(label: "charlotte.pipeline.decode", qos: .userInitiated)
+        let gpuQueue = DispatchQueue(label: "charlotte.pipeline.gpu", qos: .userInitiated)
+        let postQueue = DispatchQueue(label: "charlotte.pipeline.post", qos: .userInitiated)
+
+        // Stage 1: Dedicated VP9 Decode Worker -> decodeChannel (capacity 3)
+        let decodeTask = Task<Result<Void, any Error>, Never>(priority: .userInitiated) {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Result<Void, any Error>, Never>) in
+                decodeQueue.async {
+                    do {
+                        var emittedCount = 0
+                        for frameIdx in 0..<effectiveRange.upperBound {
+                            if cancelFlag.withLock({ $0 }) {
+                                throw CancellationError()
+                            }
+
+                            let raw = decoder.readStdoutExactly(frameByteCount)
+                            guard raw.count == frameByteCount else {
+                                if cancelFlag.withLock({ $0 }) {
+                                    throw CancellationError()
+                                }
+                                let exitCode = decoder.waitUntilExit()
+                                stderrGroup.wait()
+                                let stderrText = stderrBox.withLock { $0 }
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                                throw EngineError.ffmpegFailed(
+                                    context: "VP9 source decode ended early at frame \(frameIdx)/\(effectiveRange.upperBound) (\(raw.count)/\(frameByteCount) bytes)",
+                                    exitCode: exitCode,
+                                    stderr: stderrText
+                                )
+                            }
+
+                            guard effectiveRange.contains(frameIdx) else {
+                                continue
+                            }
+
+                            try decodeChannel.sendBlocking(DecodedFrame(
+                                frameIndex: frameIdx,
+                                emittedIndex: emittedCount,
+                                rawYUV420P8: raw
+                            ))
+                            emittedCount += 1
+                        }
+
+                        if effectiveRange.upperBound < totalFrames {
+                            // Partial range complete: stop decoder early without decoding trailing frames.
+                            decoder.closeStdout()
+                            _ = decoder.terminateAndReap(gracePeriod: grace)
+                            stderrGroup.wait()
+                        } else {
+                            // Full clip decoded: verify clean decoder exit (no silent FFmpeg failure).
+                            let exitCode = decoder.waitUntilExit()
+                            stderrGroup.wait()
+                            let stderrText = stderrBox.withLock { $0 }
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            if exitCode != 0 && !cancelFlag.withLock({ $0 }) {
+                                throw EngineError.ffmpegFailed(
+                                    context: "VP9 source decode failed",
+                                    exitCode: exitCode,
+                                    stderr: stderrText
+                                )
+                            }
+                        }
+
+                        decodeChannel.finish()
+                        continuation.resume(returning: .success(()))
+                    } catch {
+                        if cancelFlag.withLock({ $0 }) || error is CancellationError {
+                            decodeChannel.cancel()
+                            _ = decoder.terminateAndReap(gracePeriod: grace)
+                            stderrGroup.wait()
+                            continuation.resume(returning: .failure(CancellationError()))
+                        } else {
+                            decodeChannel.fail(error)
+                            _ = decoder.terminateAndReap(gracePeriod: grace)
+                            stderrGroup.wait()
+                            continuation.resume(returning: .failure(error))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 2: Dedicated GPU Worker (Zero-Copy Single-CB Restore + MPSGraph ArtCNN) -> gpuToPostChannel (capacity 3)
+        let gpuTask = Task<Result<Void, any Error>, Never>(priority: .userInitiated) {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Result<Void, any Error>, Never>) in
+                gpuQueue.async {
+                    do {
+                        while let decoded = try decodeChannel.receiveBlocking() {
+                            if cancelFlag.withLock({ $0 }) {
+                                throw CancellationError()
+                            }
+
+                            let payload: GPUStagePayload = try autoreleasepool {
+                                if let restoration, let upscaler {
+                                    // Zero-copy GPU chain: waitUntilCompleted: false eliminates inter-stage CPU sync bubble!
+                                    let restored = try restoration.restoreRawYUV420P8ToGPUBuffers(
+                                        contiguousData: decoded.rawYUV420P8,
+                                        width: srcWidth,
+                                        height: srcHeight,
+                                        colorMetadata: .genshinDefault,
+                                        frameIndex: UInt32(decoded.frameIndex),
+                                        waitUntilCompleted: false
+                                    )
+                                    let gpuOut = try upscaler.upscaleGPUPhase(from: restored, targetHeight: targetHeight)
+                                    return .artCNN(gpuOut)
+                                } else if let restoration {
+                                    let restored = try restoration.restoreRawYUV420P8ToGPUBuffers(
+                                        contiguousData: decoded.rawYUV420P8,
+                                        width: srcWidth,
+                                        height: srcHeight,
+                                        colorMetadata: .genshinDefault,
+                                        frameIndex: UInt32(decoded.frameIndex),
+                                        waitUntilCompleted: false
+                                    )
+                                    return .restored(restored)
+                                } else if let upscaler {
+                                    let gpuOut = try upscaler.upscaleGPUPhase(
+                                        rawYUV420P8: decoded.rawYUV420P8,
+                                        width: srcWidth,
+                                        height: srcHeight,
+                                        colorMetadata: .genshinDefault,
+                                        targetHeight: targetHeight
+                                    )
+                                    return .artCNN(gpuOut)
+                                } else {
+                                    let frame8 = try YUV420Frame(
+                                        width: srcWidth,
+                                        height: srcHeight,
+                                        format: .yuv420p8,
+                                        colorMetadata: .genshinDefault,
+                                        contiguousData: decoded.rawYUV420P8
+                                    )
+                                    let finalized = try finalize10Stage!.finalize(
+                                        frame: frame8,
+                                        frameIndex: UInt32(decoded.frameIndex)
+                                    )
+                                    return .yuv10Frame(finalized)
+                                }
+                            }
+
+                            try gpuToPostChannel.sendBlocking(GPUStageItem(
+                                frameIndex: decoded.frameIndex,
+                                emittedIndex: decoded.emittedIndex,
+                                payload: payload
+                            ))
+                        }
+
+                        gpuToPostChannel.finish()
+                        continuation.resume(returning: .success(()))
+                    } catch {
+                        if cancelFlag.withLock({ $0 }) || error is CancellationError {
+                            decodeChannel.cancel()
+                            gpuToPostChannel.cancel()
+                            continuation.resume(returning: .failure(CancellationError()))
+                        } else {
+                            decodeChannel.fail(error)
+                            gpuToPostChannel.fail(error)
+                            continuation.resume(returning: .failure(error))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 3: Post / Dither / Card Stage -> Stage 4 Encoder (`onFrame`)
+        let lockedCardContext = cardContext
+        let lockedCardBurns = cardBurns
         do {
             try await withTaskCancellationHandler {
-                var emittedCount = 0
-                for frameIdx in 0..<effectiveRange.upperBound {
+                while let item = try await gpuToPostChannel.receive() {
                     try Task.checkCancellation()
 
-                    // Offload blocking POSIX pipe read off Swift's cooperative thread pool.
-                    let raw = try await Self.runBlockingIO {
-                        decoder.readStdoutExactly(frameByteCount)
-                    }
-                    guard raw.count == frameByteCount else {
-                        let exitCode = await Self.waitForExitOffPool(decoder)
-                        let stderrText = await stderrTask.value.trimmingCharacters(in: .whitespacesAndNewlines)
-                        throw EngineError.ffmpegFailed(
-                            context: "VP9 source decode ended early at frame \(frameIdx)/\(effectiveRange.upperBound) (\(raw.count)/\(frameByteCount) bytes)",
-                            exitCode: exitCode,
-                            stderr: stderrText
-                        )
-                    }
-
-                    guard effectiveRange.contains(frameIdx) else {
-                        continue
-                    }
-
-                    var frame = try YUV420Frame(
-                        width: srcWidth,
-                        height: srcHeight,
-                        format: .yuv420p8,
-                        colorMetadata: .genshinDefault,
-                        contiguousData: raw
-                    )
-
-                    // 1. Metal restoration at source resolution -> YUV420P10
-                    if let restoration {
-                        frame = try await restoration.restore(frame: frame, frameIndex: UInt32(frameIdx))
-                    }
-
-                    // 2. ArtCNN MPSGraph super-resolution -> target resolution YUV420P10
-                    if let upscaler {
-                        frame = try await upscaler.upscale(frame: frame, targetHeight: targetHeight)
-                    } else if frame.format == .yuv420p8, let finalize10Stage {
-                        let promoted = frame.promotedTo16Bit()
-                        frame = try finalize10Stage.finalize(frame: promoted, frameIndex: UInt32(frameIdx))
-                    }
-
-                    // 3. Animated name card composite at TARGET resolution (after upscale!),
-                    //    using ctx.metadata.frameRange consistently with CardTextBurns.
-                    if let ctx = cardContext,
-                       let burns = cardBurns,
-                       ctx.metadata.frameRange.contains(frameIdx) {
-                        let cardFrameIdx = frameIdx - ctx.metadata.frameRange.lowerBound
-                        let rgbFrame = try await chromaConverter.convertYUV420ToRGB(frame)
-                        var interleaved = rgbFrame.interleavedRGB()
-                        let (blackBurn, whiteBurn) = try await Self.runBlockingIO {
-                            try burns.frame(at: cardFrameIdx)
+                    let contiguousYUV: Data
+                    if let ctx = lockedCardContext,
+                       let burns = lockedCardBurns,
+                       ctx.metadata.frameRange.contains(item.frameIndex) {
+                        let cardFrameIdx = item.frameIndex - ctx.metadata.frameRange.lowerBound
+                        let baseFrame: YUV420Frame = try await Self.runOnQueue(postQueue) {
+                            try autoreleasepool {
+                                switch item.payload {
+                                case .artCNN(let gpuOut):
+                                    return try upscaler!.finishDitherToFrame(gpuOut)
+                                case .restored(let restored):
+                                    return try restored.toYUV420Frame()
+                                case .yuv10Frame(let frame):
+                                    return frame
+                                }
+                            }
                         }
-                        try ctx.compositeFrameRGB(
-                            index: cardFrameIdx,
-                            rgb: &interleaved,
-                            textOverBlackRGB: blackBurn,
-                            textOverWhiteRGB: whiteBurn
-                        )
-                        let compositedRGB = try RGBFloatFrame(
-                            width: targetWidth,
-                            height: targetHeight,
-                            interleavedRGB: interleaved
-                        )
-                        frame = try await chromaConverter.convertRGBToYUV420(
+
+                        // Animated name card composite at TARGET resolution (after upscale!),
+                        // preserving exact chroma fidelity with 8-iteration ChromaPreservingYUVConverter.
+                        let rgbFrame = try await chromaConverter.convertYUV420ToRGB(baseFrame)
+                        let compositedRGB: RGBFloatFrame = try await Self.runOnQueue(postQueue) {
+                            try autoreleasepool {
+                                var interleaved = rgbFrame.interleavedRGB()
+                                let (blackBurn, whiteBurn) = try burns.frame(at: cardFrameIdx)
+                                try ctx.compositeFrameRGB(
+                                    index: cardFrameIdx,
+                                    rgb: &interleaved,
+                                    textOverBlackRGB: blackBurn,
+                                    textOverWhiteRGB: whiteBurn
+                                )
+                                return try RGBFloatFrame(
+                                    width: targetWidth,
+                                    height: targetHeight,
+                                    interleavedRGB: interleaved
+                                )
+                            }
+                        }
+                        let compositedYUV = try await chromaConverter.convertRGBToYUV420(
                             compositedRGB,
                             configuration: ChromaPreservingConfiguration(
                                 iterations: 8,
@@ -386,65 +572,89 @@ public final class CharlotteGPUVideoProcessor: VideoFrameProcessing, Sendable {
                                 range: .limited
                             )
                         )
+                        contiguousYUV = try await Self.runOnQueue(postQueue) {
+                            compositedYUV.contiguousData()
+                        }
+                    } else {
+                        // Fast zero-copy path: overlap CPU Floyd-Steinberg dithering or 3-memcpy packing
+                        // on Stage 3 thread while Stage 2 runs Frame N+1 on Apple Silicon GPU!
+                        contiguousYUV = try await Self.runOnQueue(postQueue) {
+                            try autoreleasepool {
+                                switch item.payload {
+                                case .artCNN(let gpuOut):
+                                    return try upscaler!.finishDitherToContiguousYUV420P10(gpuOut)
+                                case .restored(let restored):
+                                    return try restored.toContiguousYUV420P10()
+                                case .yuv10Frame(let frame):
+                                    return frame.contiguousData()
+                                }
+                            }
+                        }
                     }
 
-                    try await onFrame(emittedCount, frame.contiguousData())
-                    emittedCount += 1
+                    try await onFrame(item.emittedIndex, contiguousYUV)
                 }
 
-                if effectiveRange.upperBound < totalFrames {
-                    // Partial range complete: stop decoder early without decoding trailing frames.
-                    decoder.closeStdout()
-                    await Self.terminateOffPool(decoder, gracePeriod: grace)
-                } else {
-                    // Full clip decoded: verify clean decoder exit (no silent FFmpeg failure).
-                    let exitCode = await Self.waitForExitOffPool(decoder)
-                    let stderrText = await stderrTask.value.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if exitCode != 0 {
-                        throw EngineError.ffmpegFailed(
-                            context: "VP9 source decode failed",
-                            exitCode: exitCode,
-                            stderr: stderrText
-                        )
-                    }
+                // Join Stage 1 & Stage 2 and propagate any trailing decoder or GPU errors cleanly.
+                let decodeResult = await decodeTask.value
+                let gpuResult = await gpuTask.value
+
+                if Task.isCancelled || cancelFlag.withLock({ $0 }) {
+                    throw CancellationError()
+                }
+                if case .failure(let gpuError) = gpuResult {
+                    throw gpuError
+                }
+                if case .failure(let decodeError) = decodeResult {
+                    throw decodeError
                 }
             } onCancel: {
+                cancelFlag.withLock { $0 = true }
+                decodeChannel.cancel()
+                gpuToPostChannel.cancel()
                 DispatchQueue.global(qos: .userInitiated).async {
                     burnsForCancel?.close()
                     _ = decoder.terminateAndReap(gracePeriod: grace)
                 }
             }
         } catch {
+            let isCancelled = Task.isCancelled || cancelFlag.withLock({ $0 }) || error is CancellationError
+            if isCancelled {
+                cancelFlag.withLock { $0 = true }
+                decodeChannel.cancel()
+                gpuToPostChannel.cancel()
+            } else {
+                decodeChannel.fail(error)
+                gpuToPostChannel.fail(error)
+            }
             await Self.closeBurnsOffPool(burnsForCancel)
             await Self.terminateOffPool(decoder, gracePeriod: grace)
-            _ = await stderrTask.value
+            _ = await decodeTask.value
+            _ = await gpuTask.value
+            await Self.waitForDispatchGroupOffPool(stderrGroup)
+            if isCancelled {
+                throw CancellationError()
+            }
             throw error
         }
 
         await Self.closeBurnsOffPool(burnsForCancel)
-        _ = await stderrTask.value
+        await Self.waitForDispatchGroupOffPool(stderrGroup)
     }
 
-    // MARK: - Non-Cooperative-Pool Blocking I/O Helpers
+    // MARK: - Non-Cooperative-Pool Worker Helpers
 
-    private static func runBlockingIO<T: Sendable>(
+    private static func runOnQueue<T: Sendable>(
+        _ queue: DispatchQueue,
         _ operation: @escaping @Sendable () throws -> T
     ) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+            queue.async {
                 do {
                     continuation.resume(returning: try operation())
                 } catch {
                     continuation.resume(throwing: error)
                 }
-            }
-        }
-    }
-
-    private static func waitForExitOffPool(_ process: ManagedChildProcess) async -> Int32 {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: process.waitUntilExit())
             }
         }
     }
@@ -463,6 +673,15 @@ public final class CharlotteGPUVideoProcessor: VideoFrameProcessing, Sendable {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 burns.close()
+                continuation.resume()
+            }
+        }
+    }
+
+    private static func waitForDispatchGroupOffPool(_ group: DispatchGroup) async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                group.wait()
                 continuation.resume()
             }
         }

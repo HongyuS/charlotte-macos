@@ -168,41 +168,107 @@ struct CutsceneEngineIntegrationTests {
     }
 
     @Test
-    func `VideoToolbox encoder mode reports clear encoderUnavailable diagnostic when ffmpeg lacks hevc_videotoolbox`() async throws {
+    func `VideoToolbox encoder mode encodes real Main10 HEVC MKV with both hard-sub and Metal restoration`() async throws {
         let ffmpegURL = try requireLocalFFmpeg()
-        let runner = FFmpegRunner()
-        guard !(try await runner.supportsEncoder("hevc_videotoolbox", ffmpegURL: ffmpegURL)) else {
-            return
-        }
-
-        let fixture = try await makeUSMFixture(stems: ["Cs_VTCheck"], ffmpegURL: ffmpegURL)
+        let fixture = try await makeUSMFixture(stems: ["Cs_VTHardSub", "Cs_VTRestore"], ffmpegURL: ffmpegURL)
         defer { try? FileManager.default.removeItem(at: fixture.root) }
 
         let subDir = fixture.paths.subtitlesDirectory.appendingPathComponent("EN", isDirectory: true)
         try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
         try Data("1\n00:00:00,00 --> 00:00:01,00\nSub\n".utf8)
-            .write(to: subDir.appendingPathComponent("Cs_VTCheck_EN.srt"))
+            .write(to: subDir.appendingPathComponent("Cs_VTHardSub_EN.srt"))
 
-        let events = EventRecorder()
-        let engine = makeEngine(fixture: fixture, ffmpegURL: ffmpegURL)
-        let summary = try await engine.processAll(
-            usmURLs: fixture.usmURLs,
+        // 1. Hard-sub only with native VideoToolbox Main10 (no FFmpeg hevc_videotoolbox needed!).
+        let engineHardSub = makeEngine(fixture: fixture, ffmpegURL: ffmpegURL)
+        let summaryHardSub = try await engineHardSub.processAll(
+            usmURLs: [fixture.usmURLs[0]],
             outputDirectory: fixture.outputDir,
             options: RunOptions(
                 skipExisting: false,
                 hardSub: true,
                 effectCards: false,
-                encoderMode: .videoToolboxFast
+                encoderMode: .videoToolboxFast,
+                crf: 18
             )
-        ) { events.record($0) }
+        )
+        #expect(summaryHardSub.succeededFiles == ["Cs_VTHardSub.usm"])
+        #expect(summaryHardSub.notEncodedFiles.isEmpty)
 
-        #expect(summary.notEncodedFiles == ["Cs_VTCheck.usm"])
-        #expect(events.snapshot().contains {
-            if case .log(.warning, let msg) = $0 {
-                return msg.contains("hevc_videotoolbox")
-            }
-            return false
-        })
+        let hardSubMKV = fixture.outputDir.appendingPathComponent("Cs_VTHardSub/Cs_VTHardSub.mkv")
+        let runner = FFmpegRunner()
+        let probeHardSub = try await runner.runRaw(
+            executableURL: ffmpegURL,
+            arguments: ["-hide_banner", "-i", hardSubMKV.path, "-f", "null", "-"],
+            captureStdout: false,
+            captureStderr: true
+        )
+        #expect(probeHardSub.exitCode == 0)
+        #expect(probeHardSub.stderrText.contains("hevc (Main 10)"))
+        #expect(probeHardSub.stderrText.contains("yuv420p10le(tv, smpte170m/bt709/bt709)"))
+
+        // 2. Metal restoration + native VideoToolbox Main10.
+        let gpuRunner = FFmpegRunner(locator: FFmpegLocator(environment: ["CHARLOTTE_FFMPEG": ffmpegURL.path]))
+        let gpuProcessor = try CharlotteGPUVideoProcessor(ffmpegRunner: gpuRunner)
+        let engineRestore = makeEngine(fixture: fixture, ffmpegURL: ffmpegURL, videoProcessor: gpuProcessor)
+        let summaryRestore = try await engineRestore.processAll(
+            usmURLs: [fixture.usmURLs[1]],
+            outputDirectory: fixture.outputDir,
+            options: RunOptions(
+                skipExisting: false,
+                applyRestoration: true,
+                effectCards: false,
+                encoderMode: .videoToolboxFast,
+                crf: 13
+            )
+        )
+        #expect(summaryRestore.succeededFiles == ["Cs_VTRestore.usm"])
+        #expect(summaryRestore.notEncodedFiles.isEmpty)
+
+        let restoreMKV = fixture.outputDir.appendingPathComponent("Cs_VTRestore/Cs_VTRestore.mkv")
+        let probeRestore = try await runner.runRaw(
+            executableURL: ffmpegURL,
+            arguments: ["-hide_banner", "-i", restoreMKV.path, "-f", "null", "-"],
+            captureStdout: false,
+            captureStderr: true
+        )
+        #expect(probeRestore.exitCode == 0)
+        #expect(probeRestore.stderrText.contains("hevc (Main 10)"))
+        #expect(probeRestore.stderrText.contains("yuv420p10le(tv, smpte170m/bt709/bt709)"))
+
+        // 3. Combined Metal restoration + hard-sub + native VideoToolbox Main10 (exercises FFmpegSubtitleFilterProcessor).
+        let combinedFixture = try await makeUSMFixture(stems: ["Cs_VTBoth"], ffmpegURL: ffmpegURL)
+        defer { try? FileManager.default.removeItem(at: combinedFixture.root) }
+        let combinedSubDir = combinedFixture.paths.subtitlesDirectory.appendingPathComponent("EN", isDirectory: true)
+        try FileManager.default.createDirectory(at: combinedSubDir, withIntermediateDirectories: true)
+        try Data("1\n00:00:00,00 --> 00:00:01,00\nCombined Sub\n".utf8)
+            .write(to: combinedSubDir.appendingPathComponent("Cs_VTBoth_EN.srt"))
+
+        let engineBoth = makeEngine(fixture: combinedFixture, ffmpegURL: ffmpegURL, videoProcessor: gpuProcessor)
+        let summaryBoth = try await engineBoth.processAll(
+            usmURLs: [combinedFixture.usmURLs[0]],
+            outputDirectory: combinedFixture.outputDir,
+            options: RunOptions(
+                skipExisting: false,
+                applyRestoration: true,
+                hardSub: true,
+                effectCards: false,
+                encoderMode: .videoToolboxFast,
+                crf: 15
+            )
+        )
+        #expect(summaryBoth.succeededFiles == ["Cs_VTBoth.usm"])
+        #expect(summaryBoth.notEncodedFiles.isEmpty)
+
+        let bothMKV = combinedFixture.outputDir.appendingPathComponent("Cs_VTBoth/Cs_VTBoth.mkv")
+        let probeBoth = try await runner.runRaw(
+            executableURL: ffmpegURL,
+            arguments: ["-hide_banner", "-i", bothMKV.path, "-f", "null", "-"],
+            captureStdout: false,
+            captureStderr: true
+        )
+        #expect(probeBoth.exitCode == 0)
+        #expect(probeBoth.stderrText.contains("hevc (Main 10)"))
+        #expect(probeBoth.stderrText.contains("yuv420p10le(tv, smpte170m/bt709/bt709)"))
     }
 
     @Test
