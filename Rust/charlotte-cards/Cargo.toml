@@ -1,0 +1,33 @@
+# Charlotte for macOS — Animated Name Card Renderer
+# Copyright (C) 2026 Charlotte for macOS contributors
+# Derived from The-Steambird/charlotte (GPL-3.0-only)
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, version 3 of the License.
+
+[package]
+name = "charlotte-cards"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Native Rust animated name-card renderer and C-ABI static library for Charlotte for macOS"
+publish = false
+
+[lib]
+name = "charlotte_cards"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# All dependencies are MIT / Apache-2.0 / Zlib (GPL-3.0-only compatible).
+num-traits = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = { version = "2", default-features = false, features = ["deflate-miniz"] }
+
+[dev-dependencies]
+sha2 = "0.10"
+
+[profile.release]
+codegen-units = 1
+lto = true

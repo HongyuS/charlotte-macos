@@ -1,0 +1,4 @@
+module CharlotteCards {
+    header "charlotte_cards.h"
+    export *
+}
