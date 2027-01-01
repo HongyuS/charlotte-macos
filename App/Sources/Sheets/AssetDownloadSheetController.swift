@@ -47,7 +47,7 @@ public final class AssetDownloadSheetController: NSWindowController {
             backing: .buffered,
             defer: false
         )
-        panel.title = "Animated Name Card Assets"
+        panel.title = localization.gui("MAC_CARDS_SHEET_WINDOW_TITLE")
         panel.isReleasedWhenClosed = false
         super.init(window: panel)
         buildUI(in: panel)
@@ -74,13 +74,19 @@ public final class AssetDownloadSheetController: NSWindowController {
         panel.contentView = root
 
         titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-        titleLabel.stringValue = "Download Name Card Assets"
+        titleLabel.stringValue = localization.gui("MAC_CARDS_SHEET_HEADER")
 
         let sizeText = CharlotteFormatters.formatSize(Int64(manifest.totalBytes))
-        let stemList = matchingStems.isEmpty ? "all 8 supported cutscenes" : matchingStems.joined(separator: ", ")
+        let cutsceneCount = assetManager.manifestSupportedCutsceneCount
+        let stemList = matchingStems.isEmpty
+            ? localization.gui("MAC_CARDS_SHEET_ALL_CUTSCENES", values: ["count": String(cutsceneCount)])
+            : matchingStems.joined(separator: ", ")
         descriptionLabel.font = .systemFont(ofSize: 12)
         descriptionLabel.textColor = .secondaryLabelColor
-        descriptionLabel.stringValue = "Name card data (\(sizeText)) is downloaded on demand into ~/Library/Application Support/Charlotte/cards/data and SHA-256 verified so Charlotte.app stays clean of bundled game assets.\nMatching cutscenes: \(stemList)"
+        descriptionLabel.stringValue = localization.gui("MAC_CARDS_SHEET_DESCRIPTION", values: [
+            "size": sizeText,
+            "stems": stemList,
+        ])
 
         progressBar.translatesAutoresizingMaskIntoConstraints = false
         progressBar.style = .bar
@@ -91,7 +97,11 @@ public final class AssetDownloadSheetController: NSWindowController {
 
         statusLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
         statusLabel.textColor = .secondaryLabelColor
-        statusLabel.stringValue = "Ready to download (\(manifest.files.count) files, \(sizeText))."
+        statusLabel.stringValue = localization.gui("MAC_CARDS_SHEET_READY", values: [
+            "cutscenes": String(cutsceneCount),
+            "files": String(manifest.files.count),
+            "size": sizeText,
+        ])
 
         cancelButton.title = localization.gui("CANCEL")
         cancelButton.bezelStyle = .push
@@ -99,13 +109,13 @@ public final class AssetDownloadSheetController: NSWindowController {
         cancelButton.target = self
         cancelButton.action = #selector(cancelPressed(_:))
 
-        skipCardsButton.title = "Continue Without Name Cards"
+        skipCardsButton.title = localization.gui("MAC_CARDS_SHEET_CONTINUE_WITHOUT")
         skipCardsButton.bezelStyle = .push
         skipCardsButton.isHidden = !allowContinueWithoutCards
         skipCardsButton.target = self
         skipCardsButton.action = #selector(skipCardsPressed(_:))
 
-        downloadButton.title = "Download"
+        downloadButton.title = localization.gui("MAC_CARDS_SHEET_DOWNLOAD")
         downloadButton.bezelStyle = .push
         downloadButton.tintProminence = .primary
         downloadButton.keyEquivalent = "\r"
@@ -157,38 +167,48 @@ public final class AssetDownloadSheetController: NSWindowController {
         case .checking:
             progressBar.isIndeterminate = true
             progressBar.startAnimation(nil)
-            statusLabel.stringValue = "Checking disk space and release archive…"
+            statusLabel.stringValue = localization.gui("MAC_CARDS_STATE_CHECKING")
             statusLabel.textColor = .secondaryLabelColor
         case .downloading(let received, let expected):
             if let expected, expected > 0 {
                 progressBar.stopAnimation(nil)
                 progressBar.isIndeterminate = false
                 progressBar.doubleValue = min(max(Double(received) / Double(expected), 0), 1)
-                statusLabel.stringValue = "Downloading \(CharlotteFormatters.formatSize(received)) / \(CharlotteFormatters.formatSize(expected))…"
+                statusLabel.stringValue = localization.gui("MAC_CARDS_STATE_DOWNLOADING_KNOWN", values: [
+                    "received": CharlotteFormatters.formatSize(received),
+                    "expected": CharlotteFormatters.formatSize(expected),
+                ])
             } else {
                 progressBar.isIndeterminate = true
                 progressBar.startAnimation(nil)
-                statusLabel.stringValue = "Downloading \(CharlotteFormatters.formatSize(received))…"
+                statusLabel.stringValue = localization.gui("MAC_CARDS_STATE_DOWNLOADING_UNKNOWN", values: [
+                    "received": CharlotteFormatters.formatSize(received),
+                ])
             }
         case .extracting:
             progressBar.isIndeterminate = true
             progressBar.startAnimation(nil)
-            statusLabel.stringValue = "Extracting archive safely…"
+            statusLabel.stringValue = localization.gui("MAC_CARDS_STATE_EXTRACTING")
         case .verifying(let verified, let total):
             progressBar.stopAnimation(nil)
             progressBar.isIndeterminate = false
             progressBar.doubleValue = total > 0 ? Double(verified) / Double(total) : 1.0
-            statusLabel.stringValue = "Verifying SHA-256 digests (\(verified) / \(total))…"
+            statusLabel.stringValue = localization.gui("MAC_CARDS_STATE_VERIFYING", values: [
+                "verified": String(verified),
+                "total": String(total),
+            ])
         case .installed(_, let bytes):
             progressBar.stopAnimation(nil)
             progressBar.isIndeterminate = false
             progressBar.doubleValue = 1.0
-            statusLabel.stringValue = "Verified and installed (\(CharlotteFormatters.formatSize(bytes)))."
+            statusLabel.stringValue = localization.gui("MAC_CARDS_STATE_INSTALLED", values: [
+                "size": CharlotteFormatters.formatSize(bytes),
+            ])
             statusLabel.textColor = CharlotteTheme.success
             finish(with: .proceedWithCards)
         case .cancelled:
             progressBar.stopAnimation(nil)
-            statusLabel.stringValue = "Download cancelled."
+            statusLabel.stringValue = localization.gui("MAC_CARDS_STATE_CANCELLED")
             downloadButton.isEnabled = true
             skipCardsButton.isEnabled = true
         case .failed(let message):

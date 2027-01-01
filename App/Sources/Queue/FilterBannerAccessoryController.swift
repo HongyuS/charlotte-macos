@@ -36,6 +36,7 @@ public final class FilterBannerAccessoryController: NSSplitViewItemAccessoryView
         summaryLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
         summaryLabel.textColor = .secondaryLabelColor
         summaryLabel.lineBreakMode = .byTruncatingTail
+        summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         scopeControl.translatesAutoresizingMaskIntoConstraints = false
         scopeControl.segmentStyle = .rounded
@@ -44,12 +45,16 @@ public final class FilterBannerAccessoryController: NSSplitViewItemAccessoryView
         scopeControl.target = self
         scopeControl.action = #selector(scopeChanged(_:))
         scopeControl.controlSize = .small
+        scopeControl.setContentHuggingPriority(.required, for: .horizontal)
+        scopeControl.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         clearButton.translatesAutoresizingMaskIntoConstraints = false
         clearButton.bezelStyle = .accessoryBarAction
         clearButton.controlSize = .small
         clearButton.target = self
         clearButton.action = #selector(clearFilter(_:))
+        clearButton.setContentHuggingPriority(.required, for: .horizontal)
+        clearButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         probeIndicator.translatesAutoresizingMaskIntoConstraints = false
         probeIndicator.style = .spinning
@@ -103,14 +108,15 @@ public final class FilterBannerAccessoryController: NSSplitViewItemAccessoryView
 
     public func reapplyLocalization() {
         let loc = store.localization
-        scopeControl.setLabel("All", forSegment: 0)
-        scopeControl.setLabel("Missing Key", forSegment: 1)
-        scopeControl.setLabel(loc.gui("STATUS_NOT_ENCODED"), forSegment: 2)
-        scopeControl.setLabel(loc.gui("STATUS_ERROR"), forSegment: 3)
+        scopeControl.setLabel(loc.gui("MAC_FILTER_ALL"), forSegment: 0)
+        scopeControl.setLabel(loc.gui("MAC_FILTER_MISSING_KEY"), forSegment: 1)
+        scopeControl.setLabel(loc.gui("MAC_FILTER_NOT_ENCODED"), forSegment: 2)
+        scopeControl.setLabel(loc.gui("MAC_FILTER_ERRORS"), forSegment: 3)
         clearButton.title = loc.gui("CLEAR")
     }
 
     private func syncFromStore() {
+        let loc = store.localization
         let showForProbe = (store.activity == .probing)
         let showForFilter = store.isFilterActive
         let shouldShow = showForProbe || showForFilter
@@ -121,10 +127,15 @@ public final class FilterBannerAccessoryController: NSSplitViewItemAccessoryView
 
         if showForProbe {
             probeIndicator.startAnimation(nil)
-            summaryLabel.stringValue = "Probing \(store.allItems.count) cutscenes…"
+            summaryLabel.stringValue = loc.gui("MAC_QUEUE_PROBING_CUTSCENES", values: [
+                "count": String(store.allItems.count),
+            ])
         } else {
             probeIndicator.stopAnimation(nil)
-            summaryLabel.stringValue = "\(store.visibleItems.count) of \(store.allItems.count) matching"
+            summaryLabel.stringValue = loc.gui("MAC_WINDOW_SUBTITLE_MATCHING", values: [
+                "visible": String(store.visibleItems.count),
+                "total": String(store.allItems.count),
+            ])
         }
 
         if let idx = QueueFilterScope.allCases.firstIndex(of: store.filterScope) {

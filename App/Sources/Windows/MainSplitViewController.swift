@@ -11,8 +11,8 @@ private final class DropOverlayCardView: NSView {
     }
 }
 
-/// Window-level `NSDraggingDestination` host view wrapping the split view without flicker
-/// across child `NSTableView` / `NSTextView` boundaries.
+/// Window-level `NSDraggingDestination` overlay view hosted on `MainSplitViewController.view`
+/// without intercepting normal mouse events or flickering across child table/log boundaries.
 @MainActor
 public final class DropHostView: NSView {
     public var canAcceptDrop: (() -> Bool)?
@@ -33,6 +33,12 @@ public final class DropHostView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    /// Pass all normal pointer events straight through to the underlying split view hierarchy.
+    /// Window-level file drag callbacks are forwarded by `MainWindowController`'s window subclass.
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
     }
 
     public func updateOverlayCopy(title: String, hint: String) {
@@ -143,15 +149,67 @@ public final class DropHostView: NSView {
     }
 }
 
-/// Outer horizontal `NSSplitViewController` pairing `WorkspaceSplitViewController` (with the bottom
-/// `OutputRunBarAccessoryController` mounted via `bottomAlignedAccessoryViewControllers`) and the
-/// full-height right-side `NSSplitViewItem(inspectorWithViewController: InspectorViewController)`.
+/// Vertical container pairing `WorkspaceSplitViewController` (top, flexible height) and the
+/// fixed-height docked `OutputRunBarAccessoryController` (bottom) with zero overlap.
+@MainActor
+public final class WorkspaceContainerViewController: NSViewController {
+    public let workspaceSplitViewController: WorkspaceSplitViewController
+    public let outputRunBarAccessoryController: OutputRunBarAccessoryController
+
+    public init(
+        workspaceSplitViewController: WorkspaceSplitViewController,
+        outputRunBarAccessoryController: OutputRunBarAccessoryController
+    ) {
+        self.workspaceSplitViewController = workspaceSplitViewController
+        self.outputRunBarAccessoryController = outputRunBarAccessoryController
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    public override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 880, height: 800))
+        root.translatesAutoresizingMaskIntoConstraints = false
+        view = root
+
+        addChild(workspaceSplitViewController)
+        addChild(outputRunBarAccessoryController)
+
+        let workspaceView = workspaceSplitViewController.view
+        workspaceView.translatesAutoresizingMaskIntoConstraints = false
+
+        let outputBarView = outputRunBarAccessoryController.view
+        outputBarView.translatesAutoresizingMaskIntoConstraints = false
+
+        root.addSubview(workspaceView)
+        root.addSubview(outputBarView)
+
+        NSLayoutConstraint.activate([
+            workspaceView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            workspaceView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            workspaceView.topAnchor.constraint(equalTo: root.topAnchor),
+            workspaceView.bottomAnchor.constraint(equalTo: outputBarView.topAnchor),
+
+            outputBarView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            outputBarView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            outputBarView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+    }
+}
+
+/// Outer horizontal `NSSplitViewController` pairing `WorkspaceContainerViewController`
+/// (`WorkspaceSplitViewController` stacked cleanly above docked `OutputRunBarAccessoryController`)
+/// and the full-height right-side `NSSplitViewItem(inspectorWithViewController: InspectorViewController)`.
 @MainActor
 public final class MainSplitViewController: NSSplitViewController {
     public let store: MainStore
     public let workspaceSplitViewController: WorkspaceSplitViewController
     public let inspectorViewController: InspectorViewController
     public let outputRunBarAccessoryController: OutputRunBarAccessoryController
+    public let workspaceContainerViewController: WorkspaceContainerViewController
 
     public private(set) var workspaceItem: NSSplitViewItem!
     public private(set) var inspectorItem: NSSplitViewItem!
@@ -161,6 +219,10 @@ public final class MainSplitViewController: NSSplitViewController {
         self.workspaceSplitViewController = WorkspaceSplitViewController(store: store)
         self.inspectorViewController = InspectorViewController(store: store)
         self.outputRunBarAccessoryController = OutputRunBarAccessoryController(store: store)
+        self.workspaceContainerViewController = WorkspaceContainerViewController(
+            workspaceSplitViewController: self.workspaceSplitViewController,
+            outputRunBarAccessoryController: self.outputRunBarAccessoryController
+        )
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -176,11 +238,9 @@ public final class MainSplitViewController: NSSplitViewController {
         splitView.dividerStyle = .thin
         splitView.autosaveName = NSSplitView.AutosaveName("CharlotteMainSplit")
 
-        let wsItem = NSSplitViewItem(viewController: workspaceSplitViewController)
+        let wsItem = NSSplitViewItem(viewController: workspaceContainerViewController)
         wsItem.minimumThickness = 640
         wsItem.holdingPriority = .defaultLow
-        wsItem.automaticallyAdjustsSafeAreaInsets = true
-        wsItem.bottomAlignedAccessoryViewControllers = [outputRunBarAccessoryController]
         workspaceItem = wsItem
 
         let inspItem = NSSplitViewItem(inspectorWithViewController: inspectorViewController)

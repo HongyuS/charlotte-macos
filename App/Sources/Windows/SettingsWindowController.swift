@@ -5,27 +5,47 @@ import CharlotteEngine
 import CharlotteResources
 import Foundation
 
-/// Modeless native macOS Settings window (`⌘,`) hosting a toolbar-style `NSTabViewController`
-/// (`General`, `Output & MKV`, `Video & x265`).
+/// Shared macOS 27 HIG layout metrics ensuring consistent alignment across all 4 Settings tabs.
+private enum SettingsLayout {
+    static let windowWidth: CGFloat = 600
+    static let horizontalPadding: CGFloat = 24
+    static let verticalPadding: CGFloat = 20
+    static let labelColumnWidth: CGFloat = 155
+    static let popupWidth: CGFloat = 320
+    static let gridColumnSpacing: CGFloat = 12
+    static let gridRowSpacing: CGFloat = 10
+
+    static var contentWidth: CGFloat {
+        windowWidth - (horizontalPadding * 2)
+    }
+
+    static var valueColumnWidth: CGFloat {
+        contentWidth - labelColumnWidth - gridColumnSpacing
+    }
+}
+
+/// Modeless native macOS Settings window (`⌘,`) hosting a 4-tab toolbar `NSTabViewController`:
+/// 1. `General` (Appearance, Language, Startup Update Check, Reset Actions)
+/// 2. `Game & Assets` (Multi-Directory Game Installations + Unified Local Data & Assets)
+/// 3. `Output & MKV` (Default Audio/Subtitle/Codec + Run Flags + Main-Bar Destination Hint)
+/// 4. `Video & Encoding` (Filters, Resolution, Precision, Encoder, CRF, Collapsible x265 Section)
 ///
-/// Key behavior invariants:
-/// - Single unified `OutputDirectory` synchronized live with the main bottom Output/Run bar
+/// Key invariants:
 /// - ZERO 300ms typing debounce on `x265 params` — commits strictly on `textDidEndEditing`,
-///   `windowWillClose`, or explicit button click (`Reset to Preset Default`), with smart dashes,
-///   smart quotes, spellcheck, text replacement, and Writing Tools explicitly disabled
-/// - Live 8-locale language switching without restart
-/// - Confirmed `Reset to Defaults…` resetting `RunOptions`, `CheckForUpdatesOnStartup`, and `Language`
+///   tab switch, `windowWillClose`, or explicit button click (`Reset to Preset Default`), with
+///   smart dashes, smart quotes, spellcheck, text replacement, and Writing Tools disabled.
+/// - Live 8-locale language switching across all 4 tabs without restart.
 @MainActor
 public final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     public let store: MainStore
-    private let tabController: SettingsTabViewController
+    internal let tabController: SettingsTabViewController
 
     public init(store: MainStore) {
         self.store = store
         self.tabController = SettingsTabViewController(store: store)
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 620, height: 480),
+            contentRect: NSRect(x: 0, y: 0, width: SettingsLayout.windowWidth, height: 320),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -37,6 +57,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         window.contentViewController = tabController
         super.init(window: window)
         window.delegate = self
+        tabController.resizeWindowToFitSelectedTab(animated: false)
         window.center()
     }
 
@@ -48,11 +69,17 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     public func present() {
         window?.title = store.localization.gui("SETTINGS_TITLE")
         tabController.syncAllTabs()
+        tabController.resizeWindowToFitSelectedTab(animated: false)
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
     }
 
-    /// Commits any active field/text-view edits (e.g. `x265 params`, `CRF`, `OutputDirectory`)
+    /// Re-applies localized strings across all 4 tabs and toolbar items.
+    public func reapplyLocalization() {
+        tabController.reapplyLocalization()
+    }
+
+    /// Commits any active field/text-view edits (e.g. `CRF`, `x265 params`)
     /// before closing or starting a batch run.
     public func flushPendingEdits() {
         tabController.flushPendingEdits()
@@ -67,21 +94,38 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     }
 }
 
-// MARK: - Toolbar Tab Container
+// MARK: - Tab Protocol & Toolbar Tab Container
 
 @MainActor
-private final class SettingsTabViewController: NSTabViewController {
+private protocol SettingsTabPane: NSViewController {
+    var onPreferredSizeDidChange: (() -> Void)? { get set }
+    func fittedContentHeight() -> CGFloat
+    func syncFromStore()
+    func reapplyLocalization()
+    func flushPendingEdits()
+    func cleanupObservers()
+}
+
+@MainActor
+internal final class SettingsTabViewController: NSTabViewController {
     private let store: MainStore
     private let generalVC: GeneralSettingsViewController
-    private let outputVC: OutputSettingsViewController
-    private let videoVC: VideoSettingsViewController
+    private let gameAssetsVC: GameAssetsSettingsViewController
+    private let outputMKVVC: OutputMKVSettingsViewController
+    private let videoEncodingVC: VideoEncodingSettingsViewController
     private var localeObserverID: UUID?
+    private var previousSelectedTabIndex: Int?
+
+    private var panes: [any SettingsTabPane] {
+        [generalVC, gameAssetsVC, outputMKVVC, videoEncodingVC]
+    }
 
     init(store: MainStore) {
         self.store = store
         self.generalVC = GeneralSettingsViewController(store: store)
-        self.outputVC = OutputSettingsViewController(store: store)
-        self.videoVC = VideoSettingsViewController(store: store)
+        self.gameAssetsVC = GameAssetsSettingsViewController(store: store)
+        self.outputMKVVC = OutputMKVSettingsViewController(store: store)
+        self.videoEncodingVC = VideoEncodingSettingsViewController(store: store)
         super.init(nibName: nil, bundle: nil)
         self.tabStyle = .toolbar
         self.transitionOptions = []
@@ -96,23 +140,37 @@ private final class SettingsTabViewController: NSTabViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
 
+        for pane in panes {
+            pane.onPreferredSizeDidChange = { [weak self, weak pane] in
+                guard let self, let pane else { return }
+                let selectedVC = self.tabViewItems.indices.contains(self.selectedTabViewItemIndex)
+                    ? self.tabViewItems[self.selectedTabViewItemIndex].viewController
+                    : nil
+                if selectedVC === pane {
+                    self.resizeWindowToFitSelectedTab(animated: self.view.window?.isVisible == true)
+                }
+            }
+        }
+
         let generalItem = NSTabViewItem(viewController: generalVC)
         generalItem.identifier = "general"
-        generalItem.label = "General"
         generalItem.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
 
-        let outputItem = NSTabViewItem(viewController: outputVC)
-        outputItem.identifier = "output"
-        outputItem.label = "Output & MKV"
-        outputItem.image = NSImage(systemSymbolName: "folder.badge.gearshape", accessibilityDescription: nil)
+        let gameAssetsItem = NSTabViewItem(viewController: gameAssetsVC)
+        gameAssetsItem.identifier = "gameAssets"
+        gameAssetsItem.image = NSImage(systemSymbolName: "gamecontroller", accessibilityDescription: nil)
 
-        let videoItem = NSTabViewItem(viewController: videoVC)
-        videoItem.identifier = "video"
-        videoItem.label = "Video & x265"
+        let outputMKVItem = NSTabViewItem(viewController: outputMKVVC)
+        outputMKVItem.identifier = "outputMKV"
+        outputMKVItem.image = NSImage(systemSymbolName: "folder.badge.gearshape", accessibilityDescription: nil)
+
+        let videoItem = NSTabViewItem(viewController: videoEncodingVC)
+        videoItem.identifier = "videoEncoding"
         videoItem.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)
 
         addTabViewItem(generalItem)
-        addTabViewItem(outputItem)
+        addTabViewItem(gameAssetsItem)
+        addTabViewItem(outputMKVItem)
         addTabViewItem(videoItem)
 
         localeObserverID = store.observeLocale { [weak self] _ in
@@ -121,46 +179,58 @@ private final class SettingsTabViewController: NSTabViewController {
         reapplyLocalization()
     }
 
-    private var previousSelectedTabIndex: Int?
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        resizeWindowToFitSelectedTab(animated: false)
+    }
 
     override func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
-        // Flush ONLY the tab being navigated away from (and only if its view is loaded).
-        if let prevIdx = previousSelectedTabIndex, prevIdx < tabViewItems.count {
-            flushTab(at: prevIdx)
+        if let prevIdx = previousSelectedTabIndex, prevIdx < panes.count {
+            panes[prevIdx].flushPendingEdits()
         }
         super.tabView(tabView, didSelect: tabViewItem)
         if let tabViewItem {
             previousSelectedTabIndex = tabViewItems.firstIndex(of: tabViewItem)
         }
-        guard let window = view.window,
-              let vc = tabViewItem?.viewController else { return }
-        let targetContent = vc.preferredContentSize
-        guard targetContent.width > 0, targetContent.height > 0 else { return }
-        let newFrame = window.frameRect(forContentRect: NSRect(origin: .zero, size: targetContent))
+        if let pane = tabViewItem?.viewController as? any SettingsTabPane {
+            pane.syncFromStore()
+        }
+        resizeWindowToFitSelectedTab(animated: view.window?.isVisible == true)
+    }
+
+    func resizeWindowToFitSelectedTab(animated: Bool) {
+        guard tabViewItems.indices.contains(selectedTabViewItemIndex),
+              let pane = tabViewItems[selectedTabViewItemIndex].viewController as? any SettingsTabPane else {
+            return
+        }
+        let targetHeight = max(180, ceil(pane.fittedContentHeight()))
+        let targetSize = NSSize(width: SettingsLayout.windowWidth, height: targetHeight)
+        pane.preferredContentSize = targetSize
+
+        guard let window = view.window else { return }
+        let currentContentSize = window.contentRect(forFrameRect: window.frame).size
+        if abs(currentContentSize.width - targetSize.width) < 1,
+           abs(currentContentSize.height - targetSize.height) < 1 {
+            return
+        }
+        let newFrame = window.frameRect(forContentRect: NSRect(origin: .zero, size: targetSize))
         let topAnchoredOrigin = NSPoint(
             x: window.frame.origin.x,
             y: window.frame.maxY - newFrame.height
         )
-        window.setFrame(NSRect(origin: topAnchoredOrigin, size: newFrame.size), display: true, animate: true)
-    }
-
-    private func flushTab(at index: Int) {
-        switch index {
-        case 1: outputVC.flushPendingEdits()
-        case 2: videoVC.flushPendingEdits()
-        default: break
-        }
+        window.setFrame(NSRect(origin: topAnchoredOrigin, size: newFrame.size), display: true, animate: animated)
     }
 
     func syncAllTabs() {
-        generalVC.syncFromStore()
-        outputVC.syncFromStore()
-        videoVC.syncFromStore()
+        for pane in panes {
+            pane.syncFromStore()
+        }
     }
 
     func flushPendingEdits() {
-        outputVC.flushPendingEdits()
-        videoVC.flushPendingEdits()
+        for pane in panes {
+            pane.flushPendingEdits()
+        }
     }
 
     func cleanupObservers() {
@@ -168,48 +238,63 @@ private final class SettingsTabViewController: NSTabViewController {
             store.removeObserver(localeObserverID)
             self.localeObserverID = nil
         }
-        generalVC.cleanupObservers()
-        outputVC.cleanupObservers()
-        videoVC.cleanupObservers()
+        for pane in panes {
+            pane.cleanupObservers()
+        }
     }
 
-    private func reapplyLocalization() {
+    func reapplyLocalization() {
         let loc = store.localization
         view.window?.title = loc.gui("SETTINGS_TITLE")
-        if tabViewItems.count == 3 {
-            tabViewItems[0].label = loc.gui("GENERAL_SECTION").capitalized
-            tabViewItems[1].label = "\(loc.gui("OUTPUT")) & \(loc.gui("MKV_SECTION"))"
-            tabViewItems[2].label = "\(loc.gui("VIDEO_SECTION").capitalized) & x265"
+
+        let tabTitles = [
+            loc.gui("MAC_SETTINGS_TAB_GENERAL"),
+            loc.gui("MAC_SETTINGS_TAB_GAME_ASSETS"),
+            loc.gui("MAC_SETTINGS_TAB_OUTPUT_MKV"),
+            loc.gui("MAC_SETTINGS_TAB_VIDEO_ENCODING"),
+        ]
+
+        for (index, title) in tabTitles.enumerated() where index < tabViewItems.count {
+            let item = tabViewItems[index]
+            item.label = title
+            item.image?.accessibilityDescription = title
+            if let identifier = item.identifier as? String,
+               let toolbarItem = view.window?.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == identifier }) {
+                toolbarItem.label = title
+                toolbarItem.paletteLabel = title
+            }
         }
-        generalVC.reapplyLocalization()
-        outputVC.reapplyLocalization()
-        videoVC.reapplyLocalization()
+
+        for pane in panes {
+            pane.reapplyLocalization()
+        }
+        resizeWindowToFitSelectedTab(animated: false)
     }
 }
 
 // MARK: - Tab 1: General
 
 @MainActor
-private final class GeneralSettingsViewController: NSViewController {
+private final class GeneralSettingsViewController: NSViewController, SettingsTabPane {
     private let store: MainStore
+    var onPreferredSizeDidChange: (() -> Void)?
+
+    private let stack = NSStackView()
+    private let appearanceLabel = makeFormLabel()
     private let appearancePopup = NSPopUpButton()
+    private let languageLabel = makeFormLabel()
     private let languagePopup = NSPopUpButton()
     private let startupCheckButton = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private let assetSummaryLabel = NSTextField(wrappingLabelWithString: "")
-    private let downloadCardsButton = NSButton(title: "Download / Verify Name Cards…", target: nil, action: nil)
-    private let clearCacheButton = NSButton(title: "Clear Download Cache", target: nil, action: nil)
-    private let revealDataButton = NSButton(title: "Reveal App Support", target: nil, action: nil)
-    private let resetWarningsButton = NSButton(title: "Reset Suppressed Warnings", target: nil, action: nil)
+    private let busyCaption = NSTextField(wrappingLabelWithString: "")
+    private let resetWarningsButton = NSButton(title: "", target: nil, action: nil)
     private let resetDefaultsButton = NSButton(title: "", target: nil, action: nil)
-    private let busyCaption = NSTextField(labelWithString: "")
 
     private var observerIDs: [UUID] = []
-    private var activeSheetControllers: [AnyObject] = []
 
     init(store: MainStore) {
         self.store = store
         super.init(nibName: nil, bundle: nil)
-        preferredContentSize = NSSize(width: 620, height: 470)
+        preferredContentSize = NSSize(width: SettingsLayout.windowWidth, height: 240)
     }
 
     @available(*, unavailable)
@@ -222,10 +307,12 @@ private final class GeneralSettingsViewController: NSViewController {
         root.translatesAutoresizingMaskIntoConstraints = false
         view = root
 
-        appearancePopup.addItems(withTitles: ["System", "Light", "Dark"])
+        configurePopup(appearancePopup)
+        appearancePopup.addItems(withTitles: ["", "", ""])
         appearancePopup.target = self
         appearancePopup.action = #selector(appearanceChanged(_:))
 
+        configurePopup(languagePopup)
         for locale in SupportedLocale.allCases {
             languagePopup.addItem(withTitle: locale.nativeDisplayName)
             languagePopup.lastItem?.representedObject = locale.rawValue
@@ -236,20 +323,10 @@ private final class GeneralSettingsViewController: NSViewController {
         startupCheckButton.target = self
         startupCheckButton.action = #selector(startupCheckChanged(_:))
 
-        assetSummaryLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        assetSummaryLabel.textColor = .secondaryLabelColor
-
-        downloadCardsButton.bezelStyle = .push
-        downloadCardsButton.target = self
-        downloadCardsButton.action = #selector(downloadCardsPressed(_:))
-
-        clearCacheButton.bezelStyle = .push
-        clearCacheButton.target = self
-        clearCacheButton.action = #selector(clearCachePressed(_:))
-
-        revealDataButton.bezelStyle = .push
-        revealDataButton.target = self
-        revealDataButton.action = #selector(revealAppSupportPressed(_:))
+        busyCaption.font = .systemFont(ofSize: 11.5)
+        busyCaption.textColor = .secondaryLabelColor
+        busyCaption.preferredMaxLayoutWidth = SettingsLayout.contentWidth
+        busyCaption.isHidden = true
 
         resetWarningsButton.bezelStyle = .push
         resetWarningsButton.target = self
@@ -259,57 +336,40 @@ private final class GeneralSettingsViewController: NSViewController {
         resetDefaultsButton.target = self
         resetDefaultsButton.action = #selector(resetDefaultsPressed(_:))
 
-        busyCaption.font = .systemFont(ofSize: 11.5)
-        busyCaption.textColor = .secondaryLabelColor
-        busyCaption.isHidden = true
-
         let grid = NSGridView(views: [
-            [makeFormLabel("Engine"), NSTextField(labelWithString: "Built-in Charlotte \(CharlotteVersion.current) (Apple Silicon Metal + MPSGraph)")],
-            [makeFormLabel("Appearance"), appearancePopup],
-            [makeFormLabel("Language"), languagePopup],
+            [appearanceLabel, appearancePopup],
+            [languageLabel, languagePopup],
             [NSGridCell.emptyContentView, startupCheckButton],
         ])
-        grid.column(at: 0).xPlacement = .trailing
-        grid.rowSpacing = 12
-        grid.columnSpacing = 12
+        configureFormGrid(grid)
+        grid.row(at: 2).rowAlignment = .none
+        grid.row(at: 2).yPlacement = .center
+        grid.row(at: 2).topPadding = 2
 
-        let assetsHeader = NSTextField(labelWithString: "ON-DEMAND ASSETS (~/Library/Application Support/Charlotte)")
-        assetsHeader.font = .systemFont(ofSize: 10.5, weight: .semibold)
-        assetsHeader.textColor = .tertiaryLabelColor
+        let sep = makeSeparator()
+        let footerRow = NSStackView(views: [resetWarningsButton, makeFlexibleSpacer(), resetDefaultsButton])
+        footerRow.orientation = .horizontal
+        footerRow.alignment = .centerY
+        footerRow.spacing = 8
 
-        let assetActions = NSStackView(views: [downloadCardsButton, clearCacheButton, revealDataButton])
-        assetActions.orientation = .horizontal
-        assetActions.spacing = 8
-
-        let footerActions = NSStackView(views: [resetWarningsButton, NSView(), resetDefaultsButton])
-        footerActions.orientation = .horizontal
-        footerActions.spacing = 8
-
-        let sep1 = makeSep()
-        let sep2 = makeSep()
-        let stack = NSStackView(views: [
-            grid,
-            sep1,
-            assetsHeader,
-            assetSummaryLabel,
-            assetActions,
-            sep2,
-            busyCaption,
-            footerActions,
-        ])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 12
+        stack.spacing = 14
+        stack.detachesHiddenViews = true
+        stack.addArrangedSubview(grid)
+        stack.addArrangedSubview(sep)
+        stack.addArrangedSubview(busyCaption)
+        stack.addArrangedSubview(footerRow)
         root.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 20),
-            sep1.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            sep2.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            footerActions.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: SettingsLayout.horizontalPadding),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -SettingsLayout.horizontalPadding),
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: SettingsLayout.verticalPadding),
+            grid.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            footerRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
 
         observerIDs.append(store.observeSettings { [weak self] in self?.syncFromStore() })
@@ -318,12 +378,32 @@ private final class GeneralSettingsViewController: NSViewController {
         syncFromStore()
     }
 
+    func fittedContentHeight() -> CGFloat {
+        _ = view
+        view.setFrameSize(NSSize(width: SettingsLayout.windowWidth, height: max(view.frame.height, 200)))
+        view.layoutSubtreeIfNeeded()
+        return stack.fittingSize.height + (SettingsLayout.verticalPadding * 2)
+    }
+
     func reapplyLocalization() {
         guard isViewLoaded else { return }
         let loc = store.localization
+
+        appearanceLabel.stringValue = formLabelText(loc.gui("MAC_SETTINGS_APPEARANCE"))
+        let selectedAppearance = appearancePopup.indexOfSelectedItem
+        appearancePopup.item(at: 0)?.title = loc.gui("MAC_SETTINGS_APPEARANCE_SYSTEM")
+        appearancePopup.item(at: 1)?.title = loc.gui("MAC_SETTINGS_APPEARANCE_LIGHT")
+        appearancePopup.item(at: 2)?.title = loc.gui("MAC_SETTINGS_APPEARANCE_DARK")
+        if selectedAppearance >= 0 {
+            appearancePopup.selectItem(at: selectedAppearance)
+        }
+
+        languageLabel.stringValue = formLabelText(loc.gui("DISPLAY_LANGUAGE"))
         startupCheckButton.title = loc.gui("CHECK_FOR_UPDATES_ON_STARTUP")
-        resetDefaultsButton.title = loc.gui("RESET_TO_DEFAULTS")
-        busyCaption.stringValue = "A batch is running; changes take effect on the next run."
+        busyCaption.stringValue = loc.gui("MAC_SETTINGS_BATCH_RUNNING_NOTICE")
+        resetWarningsButton.title = loc.gui("MAC_SETTINGS_RESET_WARNINGS")
+        resetDefaultsButton.title = loc.gui("MAC_SETTINGS_RESTORE_DEFAULTS")
+        resetDefaultsButton.toolTip = loc.gui("RESET_TO_DEFAULTS_TIP")
     }
 
     func syncFromStore() {
@@ -338,37 +418,21 @@ private final class GeneralSettingsViewController: NSViewController {
         }
         startupCheckButton.state = store.settings.checkForUpdatesOnStartup ? .on : .off
         resetWarningsButton.isEnabled = !store.settings.warnAboutMissingFonts
+
+        let wasBusyHidden = busyCaption.isHidden
         busyCaption.isHidden = !store.isBusy
-        refreshAssetSummary()
+        if wasBusyHidden != busyCaption.isHidden {
+            onPreferredSizeDidChange?()
+        }
     }
 
-    private func refreshAssetSummary() {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard let manager = self.store.assetManager else {
-                self.assetSummaryLabel.stringValue = "Asset manager unavailable."
-                return
-            }
-            let cardStatus = await manager.verifyInstalledCards()
-            let usage = await manager.diskUsageSummary()
-            let cardText: String
-            switch cardStatus {
-            case .notInstalled:
-                cardText = "Not downloaded"
-            case .installed(_, let count, let bytes):
-                cardText = "Installed (\(count) files, \(CharlotteFormatters.formatSize(bytes)))"
-            case .needsUpdate:
-                cardText = "Update available"
-            case .corrupted(let missing, let mismatched):
-                cardText = "Incomplete (\(missing.count) missing, \(mismatched.count) mismatched)"
-            }
-            let subsBytes = usage.bytesByPack[.subtitles] ?? 0
-            let keysBytes = usage.bytesByPack[.keys] ?? 0
-            let fontsBytes = usage.bytesByPack[.fonts] ?? 0
-            let cacheBytes = usage.bytesByPack[.downloadCache] ?? 0
-            self.assetSummaryLabel.stringValue =
-                "Name Cards: \(cardText)\nSubtitles: \(CharlotteFormatters.formatSize(subsBytes))  ·  Keys: \(CharlotteFormatters.formatSize(keysBytes))  ·  Fonts: \(CharlotteFormatters.formatSize(fontsBytes))  ·  Cache: \(CharlotteFormatters.formatSize(cacheBytes))"
+    func flushPendingEdits() {}
+
+    func cleanupObservers() {
+        for id in observerIDs {
+            store.removeObserver(id)
         }
+        observerIDs.removeAll()
     }
 
     @objc private func appearanceChanged(_ sender: NSPopUpButton) {
@@ -389,11 +453,484 @@ private final class GeneralSettingsViewController: NSViewController {
         store.updateSettings { $0.checkForUpdatesOnStartup = (sender.state == .on) }
     }
 
+    @objc private func resetWarningsPressed(_ sender: Any?) {
+        store.setWarnAboutMissingFonts(true)
+    }
+
+    @objc private func resetDefaultsPressed(_ sender: Any?) {
+        guard let window = view.window else { return }
+        AlertPresenters.confirmResetToDefaults(on: window, localization: store.localization) { [weak self] in
+            self?.store.resetAllSettingsToDefaults()
+        }
+    }
+}
+
+// MARK: - Tab 2: Game & Assets
+
+@MainActor
+private final class GameAssetsSettingsViewController: NSViewController,
+    SettingsTabPane,
+    NSTableViewDataSource,
+    NSTableViewDelegate
+{
+    private static let installCellID = NSUserInterfaceItemIdentifier("CharlotteGameInstallCell")
+
+    private let store: MainStore
+    var onPreferredSizeDidChange: (() -> Void)?
+
+    private let stack = NSStackView()
+
+    // Section A: Game Installations
+    private let gameSectionHeader = makeSectionHeader()
+    private let installsScrollView = NSScrollView()
+    private let installsTableView = NSTableView()
+    private let emptyInstallsLabel = NSTextField(labelWithString: "")
+    private let addFolderButton = NSButton(title: "", target: nil, action: nil)
+    private let removeFolderButton = NSButton(title: "", target: nil, action: nil)
+    private let refreshGamesButton = NSButton(title: "", target: nil, action: nil)
+
+    // Section B: Local Data & Assets (unified Name Cards, Subtitles, Keys, Game Fonts, Cache)
+    private let assetsSectionHeader = makeSectionHeader()
+    private let cardsTitleLabel = makeFormLabel()
+    private let cardsValueLabel = makeValueLabel()
+    private let subtitlesTitleLabel = makeFormLabel()
+    private let subtitlesValueLabel = makeValueLabel()
+    private let keysTitleLabel = makeFormLabel()
+    private let keysValueLabel = makeValueLabel()
+    private let fontsTitleLabel = makeFormLabel()
+    private let fontsValueLabel = makeValueLabel()
+    private let cacheTitleLabel = makeFormLabel()
+    private let cacheValueLabel = makeValueLabel()
+
+    private let downloadCardsButton = NSButton(title: "", target: nil, action: nil)
+    private let clearCacheButton = NSButton(title: "", target: nil, action: nil)
+    private let revealDataButton = NSButton(title: "", target: nil, action: nil)
+
+    private var installs: [DiscoveredGameInstall] = []
+    private var lastCardStatus: CardAssetsStatus?
+    private var lastDiskUsage: AssetDiskUsageSummary?
+    private var observerIDs: [UUID] = []
+    private var activeSheetControllers: [AnyObject] = []
+
+    init(store: MainStore) {
+        self.store = store
+        super.init(nibName: nil, bundle: nil)
+        preferredContentSize = NSSize(width: SettingsLayout.windowWidth, height: 470)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(origin: .zero, size: preferredContentSize))
+        root.translatesAutoresizingMaskIntoConstraints = false
+        view = root
+
+        // Section A: Game Installations Table
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("install"))
+        column.width = SettingsLayout.contentWidth - 4
+        column.minWidth = 200
+        column.resizingMask = .autoresizingMask
+        installsTableView.addTableColumn(column)
+        installsTableView.headerView = nil
+        installsTableView.rowHeight = 30
+        installsTableView.intercellSpacing = NSSize(width: 0, height: 2)
+        installsTableView.usesAlternatingRowBackgroundColors = true
+        installsTableView.style = .plain
+        installsTableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        installsTableView.allowsMultipleSelection = false
+        installsTableView.allowsEmptySelection = true
+        installsTableView.dataSource = self
+        installsTableView.delegate = self
+
+        installsScrollView.translatesAutoresizingMaskIntoConstraints = false
+        installsScrollView.hasVerticalScroller = true
+        installsScrollView.autohidesScrollers = true
+        installsScrollView.borderType = .bezelBorder
+        installsScrollView.documentView = installsTableView
+
+        emptyInstallsLabel.translatesAutoresizingMaskIntoConstraints = false
+        emptyInstallsLabel.font = .systemFont(ofSize: 12)
+        emptyInstallsLabel.textColor = .secondaryLabelColor
+        emptyInstallsLabel.alignment = .center
+        emptyInstallsLabel.lineBreakMode = .byTruncatingTail
+        installsScrollView.addSubview(emptyInstallsLabel)
+
+        addFolderButton.bezelStyle = .push
+        addFolderButton.target = self
+        addFolderButton.action = #selector(addGameFoldersPressed(_:))
+
+        removeFolderButton.bezelStyle = .push
+        removeFolderButton.target = self
+        removeFolderButton.action = #selector(removeSelectedGameFolderPressed(_:))
+        removeFolderButton.isEnabled = false
+
+        refreshGamesButton.bezelStyle = .push
+        refreshGamesButton.target = self
+        refreshGamesButton.action = #selector(refreshGamesPressed(_:))
+
+        let gameActionsRow = NSStackView(views: [
+            addFolderButton,
+            removeFolderButton,
+            makeFlexibleSpacer(),
+            refreshGamesButton,
+        ])
+        gameActionsRow.orientation = .horizontal
+        gameActionsRow.alignment = .centerY
+        gameActionsRow.spacing = 8
+
+        // Section B: Local Data & Assets Grid
+        let assetsGrid = NSGridView(views: [
+            [cardsTitleLabel, cardsValueLabel],
+            [subtitlesTitleLabel, subtitlesValueLabel],
+            [keysTitleLabel, keysValueLabel],
+            [fontsTitleLabel, fontsValueLabel],
+            [cacheTitleLabel, cacheValueLabel],
+        ])
+        configureFormGrid(assetsGrid)
+        assetsGrid.rowSpacing = 8
+
+        downloadCardsButton.bezelStyle = .push
+        downloadCardsButton.target = self
+        downloadCardsButton.action = #selector(downloadCardsPressed(_:))
+
+        clearCacheButton.bezelStyle = .push
+        clearCacheButton.target = self
+        clearCacheButton.action = #selector(clearCachePressed(_:))
+        clearCacheButton.isEnabled = false
+
+        revealDataButton.bezelStyle = .push
+        revealDataButton.target = self
+        revealDataButton.action = #selector(revealAppSupportPressed(_:))
+
+        let assetActionsRow = NSStackView(views: [
+            downloadCardsButton,
+            clearCacheButton,
+            makeFlexibleSpacer(),
+            revealDataButton,
+        ])
+        assetActionsRow.orientation = .horizontal
+        assetActionsRow.alignment = .centerY
+        assetActionsRow.spacing = 8
+
+        let sep = makeSeparator()
+
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.detachesHiddenViews = true
+        stack.addArrangedSubview(gameSectionHeader)
+        stack.addArrangedSubview(installsScrollView)
+        stack.addArrangedSubview(gameActionsRow)
+        stack.addArrangedSubview(sep)
+        stack.addArrangedSubview(assetsSectionHeader)
+        stack.addArrangedSubview(assetsGrid)
+        stack.addArrangedSubview(assetActionsRow)
+        stack.setCustomSpacing(14, after: gameActionsRow)
+        stack.setCustomSpacing(14, after: sep)
+        stack.setCustomSpacing(14, after: assetsGrid)
+        root.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: SettingsLayout.horizontalPadding),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -SettingsLayout.horizontalPadding),
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: SettingsLayout.verticalPadding),
+            installsScrollView.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            installsScrollView.heightAnchor.constraint(equalToConstant: 124),
+            emptyInstallsLabel.centerXAnchor.constraint(equalTo: installsScrollView.centerXAnchor),
+            emptyInstallsLabel.centerYAnchor.constraint(equalTo: installsScrollView.centerYAnchor),
+            emptyInstallsLabel.leadingAnchor.constraint(greaterThanOrEqualTo: installsScrollView.leadingAnchor, constant: 16),
+            emptyInstallsLabel.trailingAnchor.constraint(lessThanOrEqualTo: installsScrollView.trailingAnchor, constant: -16),
+            gameActionsRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            assetsGrid.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            assetActionsRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+
+        observerIDs.append(store.observeGameDiscovery { [weak self] in self?.syncFromStore() })
+        observerIDs.append(store.observeSettings { [weak self] in self?.syncFromStore() })
+        reapplyLocalization()
+        syncFromStore()
+    }
+
+    func fittedContentHeight() -> CGFloat {
+        _ = view
+        view.setFrameSize(NSSize(width: SettingsLayout.windowWidth, height: max(view.frame.height, 400)))
+        view.layoutSubtreeIfNeeded()
+        return stack.fittingSize.height + (SettingsLayout.verticalPadding * 2)
+    }
+
+    func reapplyLocalization() {
+        guard isViewLoaded else { return }
+        let loc = store.localization
+
+        gameSectionHeader.stringValue = loc.gui("MAC_GAME_SECTION_INSTALLATIONS")
+        emptyInstallsLabel.stringValue = loc.gui("MAC_GAME_EMPTY_STATE")
+        addFolderButton.title = loc.gui("MAC_GAME_ADD_FOLDER")
+        removeFolderButton.title = loc.gui("MAC_GAME_REMOVE")
+        refreshGamesButton.title = loc.gui("MAC_GAME_REFRESH")
+
+        assetsSectionHeader.stringValue = loc.gui("MAC_ASSETS_SECTION_LOCAL_DATA")
+        cardsTitleLabel.stringValue = formLabelText(loc.gui("MAC_ASSETS_NAME_CARDS"))
+        subtitlesTitleLabel.stringValue = formLabelText(loc.gui("MAC_ASSETS_SUBTITLES"))
+        keysTitleLabel.stringValue = formLabelText(loc.gui("MAC_ASSETS_KEY_DATABASE"))
+        fontsTitleLabel.stringValue = formLabelText(loc.gui("MAC_ASSETS_GAME_FONTS"))
+        cacheTitleLabel.stringValue = formLabelText(loc.gui("MAC_ASSETS_DOWNLOAD_CACHE"))
+
+        downloadCardsButton.title = loc.gui("MAC_ASSETS_DOWNLOAD_VERIFY_CARDS")
+        clearCacheButton.title = loc.gui("MAC_ASSETS_CLEAR_CACHE")
+        revealDataButton.title = loc.gui("MAC_ASSETS_REVEAL_APP_SUPPORT")
+
+        installsTableView.reloadData()
+        renderAssetValues()
+        refreshAssetSummary()
+    }
+
+    func syncFromStore() {
+        guard isViewLoaded else { return }
+        installs = store.discoveredGameInstalls
+        emptyInstallsLabel.isHidden = !installs.isEmpty
+        installsTableView.reloadData()
+        updateRemoveButtonEnabledState()
+        refreshAssetSummary()
+    }
+
+    func flushPendingEdits() {}
+
     func cleanupObservers() {
         for id in observerIDs {
             store.removeObserver(id)
         }
         observerIDs.removeAll()
+    }
+
+    private func updateRemoveButtonEnabledState() {
+        let row = installsTableView.selectedRow
+        guard row >= 0, row < installs.count else {
+            removeFolderButton.isEnabled = false
+            return
+        }
+        removeFolderButton.isEnabled = store.isPersistedManualGameDirectory(installs[row].gameDirectory.path)
+    }
+
+    private func refreshAssetSummary() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let manager = self.store.assetManager else {
+                self.lastCardStatus = nil
+                self.lastDiskUsage = nil
+                self.renderAssetValues()
+                return
+            }
+            let status = await manager.verifyInstalledCards()
+            let usage = await manager.diskUsageSummary()
+            self.lastCardStatus = status
+            self.lastDiskUsage = usage
+            self.renderAssetValues()
+        }
+    }
+
+    private func renderAssetValues() {
+        guard isViewLoaded else { return }
+        let loc = store.localization
+
+        guard let manager = store.assetManager else {
+            let unavailable = loc.gui("MAC_SETTINGS_ASSET_MANAGER_UNAVAILABLE")
+            cardsValueLabel.stringValue = unavailable
+            cardsValueLabel.textColor = .secondaryLabelColor
+            subtitlesValueLabel.stringValue = loc.gui("MAC_ASSETS_NOT_DOWNLOADED")
+            subtitlesValueLabel.textColor = .secondaryLabelColor
+            keysValueLabel.stringValue = loc.gui("MAC_ASSETS_NOT_DOWNLOADED")
+            keysValueLabel.textColor = .secondaryLabelColor
+            renderFontsRow(fontsBytes: nil)
+            cacheValueLabel.stringValue = loc.gui("MAC_ASSETS_CACHE_EMPTY")
+            cacheValueLabel.textColor = .secondaryLabelColor
+            clearCacheButton.isEnabled = false
+            return
+        }
+
+        // 1. Animated Name Cards
+        let status = lastCardStatus ?? .notInstalled
+        switch status {
+        case .notInstalled:
+            cardsValueLabel.stringValue = loc.gui("MAC_ASSETS_CARDS_NOT_DOWNLOADED", values: [
+                "cutscenes": String(manager.manifestSupportedCutsceneCount),
+            ])
+            cardsValueLabel.textColor = .secondaryLabelColor
+        case .installed(_, let cutscenes, let files, let bytes):
+            cardsValueLabel.stringValue = loc.gui("MAC_ASSETS_CARDS_INSTALLED", values: [
+                "cutscenes": String(cutscenes),
+                "files": String(files),
+                "size": CharlotteFormatters.formatSize(bytes),
+            ])
+            cardsValueLabel.textColor = CharlotteTheme.success
+        case .needsUpdate(_, _, let cutscenes, _, let bytes):
+            cardsValueLabel.stringValue = loc.gui("MAC_ASSETS_CARDS_UPDATE_AVAILABLE", values: [
+                "cutscenes": String(cutscenes),
+                "size": CharlotteFormatters.formatSize(bytes),
+            ])
+            cardsValueLabel.textColor = CharlotteTheme.warning
+        case .corrupted(let missing, let mismatched):
+            cardsValueLabel.stringValue = loc.gui("MAC_ASSETS_CARDS_INCOMPLETE", values: [
+                "missing": String(missing.count),
+                "mismatched": String(mismatched.count),
+            ])
+            cardsValueLabel.textColor = CharlotteTheme.warning
+        }
+
+        let subsBytes = lastDiskUsage?.bytesByPack[.subtitles] ?? 0
+        let keysBytes = lastDiskUsage?.bytesByPack[.keys] ?? 0
+        let fontsBytes = lastDiskUsage?.bytesByPack[.fonts]
+        let cacheBytes = lastDiskUsage?.bytesByPack[.downloadCache] ?? 0
+
+        // 2. Subtitles
+        if subsBytes > 0 {
+            subtitlesValueLabel.stringValue = loc.gui("MAC_ASSETS_SUBTITLES_SYNCED", values: [
+                "size": CharlotteFormatters.formatSize(subsBytes),
+            ])
+            subtitlesValueLabel.textColor = .labelColor
+        } else {
+            subtitlesValueLabel.stringValue = loc.gui("MAC_ASSETS_NOT_DOWNLOADED")
+            subtitlesValueLabel.textColor = .secondaryLabelColor
+        }
+
+        // 3. Key Database
+        if keysBytes > 0 {
+            keysValueLabel.stringValue = loc.gui("MAC_ASSETS_KEYS_CACHED", values: [
+                "size": CharlotteFormatters.formatSize(keysBytes),
+            ])
+            keysValueLabel.textColor = .labelColor
+        } else {
+            keysValueLabel.stringValue = loc.gui("MAC_ASSETS_NOT_DOWNLOADED")
+            keysValueLabel.textColor = .secondaryLabelColor
+        }
+
+        // 4. Game Fonts (Single unified home combining CoreText validation + disk size)
+        renderFontsRow(fontsBytes: fontsBytes)
+
+        // 5. Download Cache
+        if cacheBytes > 0 {
+            cacheValueLabel.stringValue = loc.gui("MAC_ASSETS_CACHE_SIZE", values: [
+                "size": CharlotteFormatters.formatSize(cacheBytes),
+            ])
+            cacheValueLabel.textColor = .labelColor
+            clearCacheButton.isEnabled = true
+        } else {
+            cacheValueLabel.stringValue = loc.gui("MAC_ASSETS_CACHE_EMPTY")
+            cacheValueLabel.textColor = .secondaryLabelColor
+            clearCacheButton.isEnabled = false
+        }
+    }
+
+    private func renderFontsRow(fontsBytes: Int64?) {
+        let loc = store.localization
+        let cachedFonts = store.fontManager.validatedCachedFonts()
+        let missingKinds = GameFontKind.allCases.filter { cachedFonts[$0] == nil }
+
+        if missingKinds.isEmpty {
+            let effectiveBytes: Int64
+            if let fontsBytes, fontsBytes > 0 {
+                effectiveBytes = fontsBytes
+            } else {
+                effectiveBytes = cachedFonts.values.reduce(Int64(0)) { sum, url in
+                    sum + CharlotteFileOps.diskUsageBytes(at: url)
+                }
+            }
+            let fontNames = GameFontKind.allCases.map(\.fileName).joined(separator: ", ")
+            fontsValueLabel.stringValue = loc.gui("MAC_ASSETS_FONTS_READY", values: [
+                "fonts": fontNames,
+                "size": CharlotteFormatters.formatSize(effectiveBytes),
+            ])
+            fontsValueLabel.textColor = CharlotteTheme.success
+        } else {
+            let missingNames = missingKinds.map(\.fileName).joined(separator: ", ")
+            fontsValueLabel.stringValue = loc.gui("MAC_ASSETS_FONTS_MISSING", values: [
+                "fonts": missingNames,
+            ])
+            fontsValueLabel.textColor = CharlotteTheme.warning
+        }
+    }
+
+    // MARK: - NSTableViewDataSource & NSTableViewDelegate
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        installs.count
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard row >= 0, row < installs.count else { return nil }
+        let install = installs[row]
+        let cell: GameInstallRowCellView
+        if let reused = tableView.makeView(withIdentifier: Self.installCellID, owner: self) as? GameInstallRowCellView {
+            cell = reused
+        } else {
+            cell = GameInstallRowCellView()
+            cell.identifier = Self.installCellID
+        }
+
+        let loc = store.localization
+        let regionText = install.region == .cn ? loc.gui("MAC_GAME_REGION_CN") : loc.gui("MAC_GAME_REGION_GLOBAL")
+        let sourceText = install.isManual ? loc.gui("MAC_GAME_SOURCE_MANUAL") : loc.gui("MAC_GAME_SOURCE_AUTO_SHORT")
+        let canRemove = store.isPersistedManualGameDirectory(install.gameDirectory.path)
+        let path = install.gameDirectory.path
+
+        cell.configure(
+            regionText: regionText,
+            isCN: install.region == .cn,
+            sourceText: sourceText,
+            isManual: install.isManual,
+            path: path,
+            canRemove: canRemove,
+            removeAccessibilityLabel: loc.gui("MAC_GAME_REMOVE")
+        ) { [weak self] in
+            self?.store.removeManualGameDirectory(path)
+        }
+        return cell
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        updateRemoveButtonEnabledState()
+    }
+
+    // MARK: - Actions
+
+    @objc private func addGameFoldersPressed(_ sender: Any?) {
+        guard let window = view.window else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.beginSheetModal(for: window) { [weak self] resp in
+            guard resp == .OK, !panel.urls.isEmpty else { return }
+            let selectedURLs = panel.urls
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let result = self.store.addManualGameDirectories(selectedURLs)
+                if !result.invalid.isEmpty, let hostWindow = self.view.window {
+                    AlertPresenters.presentInvalidGameFoldersAlert(
+                        on: hostWindow,
+                        invalidURLs: result.invalid,
+                        localization: self.store.localization
+                    )
+                }
+            }
+        }
+    }
+
+    @objc private func removeSelectedGameFolderPressed(_ sender: Any?) {
+        let row = installsTableView.selectedRow
+        guard row >= 0, row < installs.count else { return }
+        let path = installs[row].gameDirectory.path
+        guard store.isPersistedManualGameDirectory(path) else { return }
+        store.removeManualGameDirectory(path)
+    }
+
+    @objc private func refreshGamesPressed(_ sender: Any?) {
+        store.refreshGameDiscovery()
+        refreshAssetSummary()
     }
 
     @objc private func downloadCardsPressed(_ sender: Any?) {
@@ -430,44 +967,181 @@ private final class GeneralSettingsViewController: NSViewController {
         try? FileManager.default.createDirectory(at: store.paths.dataDirectory, withIntermediateDirectories: true)
         NSWorkspace.shared.open(store.paths.dataDirectory)
     }
+}
 
-    @objc private func resetWarningsPressed(_ sender: Any?) {
-        store.setWarnAboutMissingFonts(true)
+// MARK: - Game Installation Row Cell
+
+@MainActor
+private final class GameInstallRowCellView: NSTableCellView {
+    private let regionPill = BadgePillView()
+    private let sourcePill = BadgePillView()
+    private let pathLabel = NSTextField(labelWithString: "")
+    private let removeButton = NSButton()
+    private var onRemove: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        buildUI()
     }
 
-    @objc private func resetDefaultsPressed(_ sender: Any?) {
-        guard let window = view.window else { return }
-        AlertPresenters.confirmResetToDefaults(on: window, localization: store.localization) { [weak self] in
-            self?.store.resetAllSettingsToDefaults()
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    private func buildUI() {
+        pathLabel.translatesAutoresizingMaskIntoConstraints = false
+        pathLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        pathLabel.textColor = .labelColor
+        pathLabel.lineBreakMode = .byTruncatingMiddle
+        pathLabel.usesSingleLineMode = true
+        pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pathLabel.setContentHuggingPriority(.init(1), for: .horizontal)
+
+        removeButton.translatesAutoresizingMaskIntoConstraints = false
+        removeButton.isBordered = false
+        removeButton.bezelStyle = .inline
+        removeButton.imagePosition = .imageOnly
+        removeButton.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
+        removeButton.contentTintColor = .secondaryLabelColor
+        removeButton.target = self
+        removeButton.action = #selector(removePressed(_:))
+        removeButton.setContentHuggingPriority(.required, for: .horizontal)
+        removeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let row = NSStackView(views: [regionPill, sourcePill, pathLabel, removeButton])
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.distribution = .fill
+        row.spacing = 6
+        row.detachesHiddenViews = true
+        addSubview(row)
+
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            row.centerYAnchor.constraint(equalTo: centerYAnchor),
+            regionPill.widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
+            removeButton.widthAnchor.constraint(equalToConstant: 20),
+            removeButton.heightAnchor.constraint(equalToConstant: 20),
+        ])
+    }
+
+    func configure(
+        regionText: String,
+        isCN: Bool,
+        sourceText: String,
+        isManual: Bool,
+        path: String,
+        canRemove: Bool,
+        removeAccessibilityLabel: String,
+        onRemove: @escaping () -> Void
+    ) {
+        regionPill.configure(
+            text: regionText,
+            tint: isCN ? CharlotteTheme.accent : .systemBlue
+        )
+        sourcePill.configure(
+            text: sourceText,
+            tint: isManual ? .systemGreen : .secondaryLabelColor
+        )
+        pathLabel.stringValue = path
+        pathLabel.toolTip = path
+        removeButton.isHidden = !canRemove
+        removeButton.toolTip = removeAccessibilityLabel
+        removeButton.image = NSImage(
+            systemSymbolName: "trash",
+            accessibilityDescription: removeAccessibilityLabel
+        )
+        self.onRemove = onRemove
+    }
+
+    @objc private func removePressed(_ sender: Any?) {
+        onRemove?()
+    }
+}
+
+@MainActor
+private final class BadgePillView: NSView {
+    private let label = NSTextField(labelWithString: "")
+    private var currentTint: NSColor = .secondaryLabelColor
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 4
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        label.alignment = .center
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        addSubview(label)
+
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyTintColor()
+    }
+
+    func configure(text: String, tint: NSColor) {
+        label.stringValue = text
+        currentTint = tint
+        applyTintColor()
+    }
+
+    private func applyTintColor() {
+        label.textColor = currentTint
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = CharlotteTheme.pillBackground(for: currentTint).cgColor
         }
     }
 }
 
-// MARK: - Tab 2: Output & MKV
+// MARK: - Tab 3: Output & MKV
 
 @MainActor
-private final class OutputSettingsViewController: NSViewController, NSTextFieldDelegate {
+private final class OutputMKVSettingsViewController: NSViewController, SettingsTabPane {
     private let store: MainStore
-    private let outputField = NSTextField()
-    private let browseOutputButton = NSButton(title: "", target: nil, action: nil)
+    var onPreferredSizeDidChange: (() -> Void)?
+
+    private let stack = NSStackView()
+    private let mkvSectionHeader = makeSectionHeader()
+    private let defaultAudioLabel = makeFormLabel()
     private let audioPopup = NSPopUpButton()
+    private let defaultSubtitleLabel = makeFormLabel()
     private let subtitlePopup = NSPopUpButton()
+    private let audioCodecLabel = makeFormLabel()
     private let codecPopup = NSPopUpButton()
+
+    private let runSectionHeader = makeSectionHeader()
     private let skipExistingButton = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let flatOutputButton = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let keepIntermediatesButton = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private let gameInstallsLabel = NSTextField(wrappingLabelWithString: "")
-    private let fontStatusLabel = NSTextField(labelWithString: "")
-    private let chooseGameButton = NSButton(title: "Choose Game Folder…", target: nil, action: nil)
-    private let refreshGameButton = NSButton(title: "Refresh", target: nil, action: nil)
 
+    private let destinationHintLabel = NSTextField(wrappingLabelWithString: "")
     private var observerIDs: [UUID] = []
-    private var activeSheetControllers: [AnyObject] = []
 
     init(store: MainStore) {
         self.store = store
         super.init(nibName: nil, bundle: nil)
-        preferredContentSize = NSSize(width: 620, height: 470)
+        preferredContentSize = NSSize(width: SettingsLayout.windowWidth, height: 320)
     }
 
     @available(*, unavailable)
@@ -480,30 +1154,22 @@ private final class OutputSettingsViewController: NSViewController, NSTextFieldD
         root.translatesAutoresizingMaskIntoConstraints = false
         view = root
 
-        outputField.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        outputField.delegate = self
-
-        browseOutputButton.bezelStyle = .push
-        browseOutputButton.target = self
-        browseOutputButton.action = #selector(browseOutput(_:))
-
-        let outputRow = NSStackView(views: [outputField, browseOutputButton])
-        outputRow.orientation = .horizontal
-        outputRow.spacing = 8
-
+        configurePopup(audioPopup)
         for audio in AudioLanguage.allCases {
             audioPopup.addItem(withTitle: audioDisplayName(audio))
         }
         audioPopup.target = self
         audioPopup.action = #selector(audioChanged(_:))
 
+        configurePopup(subtitlePopup)
         for sub in SubtitleLanguage.allCases {
             subtitlePopup.addItem(withTitle: "\(sub.rawValue) · \(sub.nativeDisplayName)")
         }
         subtitlePopup.target = self
         subtitlePopup.action = #selector(subtitleChanged(_:))
 
-        codecPopup.addItems(withTitles: ["FLAC (Lossless)", "Opus (256 kbps VBR)"])
+        configurePopup(codecPopup)
+        codecPopup.addItems(withTitles: ["", ""])
         codecPopup.target = self
         codecPopup.action = #selector(codecChanged(_:))
 
@@ -514,91 +1180,114 @@ private final class OutputSettingsViewController: NSViewController, NSTextFieldD
         keepIntermediatesButton.target = self
         keepIntermediatesButton.action = #selector(runFlagChanged(_:))
 
-        gameInstallsLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        gameInstallsLabel.textColor = .secondaryLabelColor
-        fontStatusLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
-
-        chooseGameButton.bezelStyle = .push
-        chooseGameButton.target = self
-        chooseGameButton.action = #selector(chooseGameFolder(_:))
-        refreshGameButton.bezelStyle = .push
-        refreshGameButton.target = self
-        refreshGameButton.action = #selector(refreshGames(_:))
-
-        let grid = NSGridView(views: [
-            [makeFormLabel("Output Folder"), outputRow],
-            [makeFormLabel("Default Audio"), audioPopup],
-            [makeFormLabel("Default Subtitle"), subtitlePopup],
-            [makeFormLabel("Audio Codec"), codecPopup],
-            [NSGridCell.emptyContentView, skipExistingButton],
-            [NSGridCell.emptyContentView, flatOutputButton],
-            [NSGridCell.emptyContentView, keepIntermediatesButton],
+        let mkvGrid = NSGridView(views: [
+            [defaultAudioLabel, audioPopup],
+            [defaultSubtitleLabel, subtitlePopup],
+            [audioCodecLabel, codecPopup],
         ])
-        grid.column(at: 0).xPlacement = .trailing
-        grid.rowSpacing = 10
-        grid.columnSpacing = 12
+        configureFormGrid(mkvGrid)
 
-        let gameHeader = NSTextField(labelWithString: "GENSHIN IMPACT WINE DISCOVERY (CN + GLOBAL)")
-        gameHeader.font = .systemFont(ofSize: 10.5, weight: .semibold)
-        gameHeader.textColor = .tertiaryLabelColor
-
-        let gameButtons = NSStackView(views: [chooseGameButton, refreshGameButton])
-        gameButtons.orientation = .horizontal
-        gameButtons.spacing = 8
-
-        let sep = makeSep()
-        let stack = NSStackView(views: [
-            grid,
-            sep,
-            gameHeader,
-            gameInstallsLabel,
-            fontStatusLabel,
-            gameButtons,
+        let runChecksStack = NSStackView(views: [
+            skipExistingButton,
+            flatOutputButton,
+            keepIntermediatesButton,
         ])
+        runChecksStack.orientation = .vertical
+        runChecksStack.alignment = .leading
+        runChecksStack.spacing = 8
+
+        let hintIcon = NSImageView()
+        hintIcon.translatesAutoresizingMaskIntoConstraints = false
+        hintIcon.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
+        hintIcon.contentTintColor = .secondaryLabelColor
+        hintIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+
+        destinationHintLabel.font = .systemFont(ofSize: 11.5)
+        destinationHintLabel.textColor = .secondaryLabelColor
+        destinationHintLabel.preferredMaxLayoutWidth = SettingsLayout.contentWidth - 24
+
+        let hintRow = NSStackView(views: [hintIcon, destinationHintLabel])
+        hintRow.orientation = .horizontal
+        hintRow.alignment = .centerY
+        hintRow.spacing = 6
+
+        let sep1 = makeSeparator()
+        let sep2 = makeSeparator()
+
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
+        stack.detachesHiddenViews = true
+        stack.addArrangedSubview(mkvSectionHeader)
+        stack.addArrangedSubview(mkvGrid)
+        stack.addArrangedSubview(sep1)
+        stack.addArrangedSubview(runSectionHeader)
+        stack.addArrangedSubview(runChecksStack)
+        stack.addArrangedSubview(sep2)
+        stack.addArrangedSubview(hintRow)
+        stack.setCustomSpacing(14, after: mkvGrid)
+        stack.setCustomSpacing(14, after: sep1)
+        stack.setCustomSpacing(14, after: runChecksStack)
+        stack.setCustomSpacing(12, after: sep2)
         root.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 20),
-            sep.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            outputField.widthAnchor.constraint(greaterThanOrEqualToConstant: 310),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: SettingsLayout.horizontalPadding),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -SettingsLayout.horizontalPadding),
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: SettingsLayout.verticalPadding),
+            mkvGrid.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep1.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep2.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            hintRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            hintIcon.widthAnchor.constraint(equalToConstant: 14),
+            hintIcon.heightAnchor.constraint(equalToConstant: 14),
         ])
 
         observerIDs.append(store.observeSettings { [weak self] in self?.syncFromStore() })
-        observerIDs.append(store.observeGameDiscovery { [weak self] in self?.syncFromStore() })
         reapplyLocalization()
         syncFromStore()
+    }
+
+    func fittedContentHeight() -> CGFloat {
+        _ = view
+        view.setFrameSize(NSSize(width: SettingsLayout.windowWidth, height: max(view.frame.height, 260)))
+        view.layoutSubtreeIfNeeded()
+        return stack.fittingSize.height + (SettingsLayout.verticalPadding * 2)
     }
 
     func reapplyLocalization() {
         guard isViewLoaded else { return }
         let loc = store.localization
-        browseOutputButton.title = loc.gui("BROWSE")
+
+        mkvSectionHeader.stringValue = loc.gui("MKV_SECTION")
+        defaultAudioLabel.stringValue = formLabelText(loc.gui("DEFAULT_AUDIO"))
+        audioPopup.toolTip = loc.gui("DEFAULT_AUDIO_TIP")
+        defaultSubtitleLabel.stringValue = formLabelText(loc.gui("DEFAULT_SUBTITLE"))
+        subtitlePopup.toolTip = loc.gui("DEFAULT_SUBTITLE_TIP")
+        audioCodecLabel.stringValue = formLabelText(loc.gui("AUDIO_CODEC"))
+        codecPopup.toolTip = loc.gui("AUDIO_CODEC_TIP")
+
+        let selectedCodec = codecPopup.indexOfSelectedItem
+        codecPopup.item(at: 0)?.title = loc.gui("MAC_OUTPUT_CODEC_FLAC")
+        codecPopup.item(at: 1)?.title = loc.gui("MAC_OUTPUT_CODEC_OPUS")
+        if selectedCodec >= 0 {
+            codecPopup.selectItem(at: selectedCodec)
+        }
+
+        runSectionHeader.stringValue = loc.gui("RUN_SECTION")
         skipExistingButton.title = loc.gui("SKIP_EXISTING")
         skipExistingButton.toolTip = loc.gui("SKIP_EXISTING_TIP")
         flatOutputButton.title = loc.gui("FLAT_OUTPUT")
         flatOutputButton.toolTip = loc.gui("FLAT_OUTPUT_TIP")
         keepIntermediatesButton.title = loc.gui("KEEP_INTERMEDIATES")
         keepIntermediatesButton.toolTip = loc.gui("KEEP_INTERMEDIATES_TIP")
-    }
 
-    func flushPendingEdits() {
-        guard isViewLoaded else { return }
-        if outputField.stringValue != store.settings.outputDirectory {
-            store.setOutputDirectory(outputField.stringValue)
-        }
+        destinationHintLabel.stringValue = loc.gui("MAC_OUTPUT_DESTINATION_HINT")
     }
 
     func syncFromStore() {
         guard isViewLoaded else { return }
-        if outputField.currentEditor() == nil {
-            outputField.stringValue = store.settings.outputDirectory
-        }
         let opts = store.settings.options
         if let aIdx = AudioLanguage.allCases.firstIndex(of: opts.defaultAudio) {
             audioPopup.selectItem(at: aIdx)
@@ -610,22 +1299,9 @@ private final class OutputSettingsViewController: NSViewController, NSTextFieldD
         skipExistingButton.state = opts.skipExisting ? .on : .off
         flatOutputButton.state = opts.flatOutput ? .on : .off
         keepIntermediatesButton.state = opts.keepIntermediates ? .on : .off
-
-        let installs = store.discoveredGameInstalls
-        if installs.isEmpty {
-            gameInstallsLabel.stringValue = "No Wine Genshin Impact installation detected yet."
-        } else {
-            gameInstallsLabel.stringValue = installs.map { install in
-                "[\(install.region.rawValue.uppercased()) · \(install.source.rawValue)] \(install.gameDirectory.path)"
-            }.joined(separator: "\n")
-        }
-
-        let cachedFonts = store.fontManager.validatedCachedFonts()
-        let jpReady = cachedFonts[.jp] != nil ? "✓ SDK_JP_Web" : "✕ Missing"
-        let scReady = cachedFonts[.sc] != nil ? "✓ SDK_SC_Web" : "✕ Missing"
-        fontStatusLabel.stringValue = "Validated Game Fonts: ja-jp.ttf (\(jpReady)) · zh-cn.ttf (\(scReady))"
-        fontStatusLabel.textColor = (cachedFonts.count == 2) ? CharlotteTheme.success : CharlotteTheme.warning
     }
+
+    func flushPendingEdits() {}
 
     func cleanupObservers() {
         for id in observerIDs {
@@ -634,32 +1310,12 @@ private final class OutputSettingsViewController: NSViewController, NSTextFieldD
         observerIDs.removeAll()
     }
 
-    func controlTextDidEndEditing(_ obj: Notification) {
-        flushPendingEdits()
-    }
-
     private func audioDisplayName(_ lang: AudioLanguage) -> String {
         switch lang {
         case .ja: "ja · 日本語"
         case .en: "en · English"
         case .zh: "zh · 中文"
         case .ko: "ko · 한국어"
-        }
-    }
-
-    @objc private func browseOutput(_ sender: Any?) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.directoryURL = store.resolvedOutputDirectoryURL
-        if let window = view.window {
-            panel.beginSheetModal(for: window) { [weak self] resp in
-                guard resp == .OK, let url = panel.url else { return }
-                Task { @MainActor [weak self] in
-                    self?.store.setOutputDirectory(url.path)
-                }
-            }
         }
     }
 
@@ -687,45 +1343,50 @@ private final class OutputSettingsViewController: NSViewController, NSTextFieldD
             s.options.keepIntermediates = (keepIntermediatesButton.state == .on)
         }
     }
-
-    @objc private func chooseGameFolder(_ sender: Any?) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        if let window = view.window {
-            panel.beginSheetModal(for: window) { [weak self] resp in
-                guard resp == .OK, let url = panel.url else { return }
-                Task { @MainActor [weak self] in
-                    self?.store.setExplicitGameDirectory(url)
-                }
-            }
-        }
-    }
-
-    @objc private func refreshGames(_ sender: Any?) {
-        store.refreshGameDiscovery()
-    }
 }
 
-// MARK: - Tab 3: Video & x265 (NO 300ms Debounce — Strict Focus/Close Commit!)
+// MARK: - Tab 4: Video & Encoding (NO 300ms Debounce — Strict Focus/Close Commit!)
 
 @MainActor
-private final class VideoSettingsViewController: NSViewController, NSTextFieldDelegate, NSTextViewDelegate {
+private final class VideoEncodingSettingsViewController: NSViewController,
+    SettingsTabPane,
+    NSTextFieldDelegate,
+    NSTextViewDelegate
+{
     private let store: MainStore
+    var onPreferredSizeDidChange: (() -> Void)?
+
+    private let stack = NSStackView()
+
+    // Section 1: Video Processing
+    private let videoSectionHeader = makeSectionHeader()
     private let restorationCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let hardSubCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let effectCardsCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private let resolutionLabel = makeFormLabel()
     private let resolutionPopup = NSPopUpButton()
+    private let precisionLabel = makeFormLabel()
     private let precisionPopup = NSPopUpButton()
+    private var precisionRow: NSGridRow?
+
+    // Section 2: Encoding
+    private let encodingSectionHeader = makeSectionHeader()
+    private let encoderLabel = makeFormLabel()
     private let encoderPopup = NSPopUpButton()
+    private let crfLabel = makeFormLabel()
     private let crfField = NSTextField()
     private let crfStepper = NSStepper()
+    private let vtHintLabel = NSTextField(wrappingLabelWithString: "")
+    private var vtHintRow: NSGridRow?
+
+    // Dynamic Section 3: x265 Preset & Parameters (visible strictly when reencodes && libx265)
+    private let x265SectionStack = NSStackView()
+    private let presetLabel = makeFormLabel()
     private let presetPopup = NSPopUpButton()
+    private let paramsTitleLabel = NSTextField(labelWithString: "")
     private let paramsScrollView = NSScrollView()
     private let paramsTextView = NSTextView()
-    private let resetPresetParamsButton = NSButton(title: "Reset to Preset Default", target: nil, action: nil)
-    private let fingerprintLabel = NSTextField(labelWithString: "")
+    private let resetPresetParamsButton = NSButton(title: "", target: nil, action: nil)
 
     private var observerIDs: [UUID] = []
     private var isUpdatingControls = false
@@ -733,7 +1394,7 @@ private final class VideoSettingsViewController: NSViewController, NSTextFieldDe
     init(store: MainStore) {
         self.store = store
         super.init(nibName: nil, bundle: nil)
-        preferredContentSize = NSSize(width: 620, height: 550)
+        preferredContentSize = NSSize(width: SettingsLayout.windowWidth, height: 360)
     }
 
     @available(*, unavailable)
@@ -753,22 +1414,37 @@ private final class VideoSettingsViewController: NSViewController, NSTextFieldDe
         effectCardsCheck.target = self
         effectCardsCheck.action = #selector(videoFlagChanged(_:))
 
-        resolutionPopup.addItems(withTitles: ["1080p (Source)", "1440p (ArtCNN)", "2160p (ArtCNN 4K)"])
+        configurePopup(resolutionPopup)
+        resolutionPopup.addItems(withTitles: ["", "", ""])
         resolutionPopup.target = self
         resolutionPopup.action = #selector(resolutionChanged(_:))
 
-        precisionPopup.addItems(withTitles: ["FP32 (Bit-Exact Default)", "FP16 (Fast GPU)"])
+        configurePopup(precisionPopup)
+        precisionPopup.addItems(withTitles: ["", ""])
         precisionPopup.target = self
         precisionPopup.action = #selector(precisionChanged(_:))
 
-        encoderPopup.addItems(withTitles: ["libx265 10-bit (Default)", "VideoToolbox HEVC Main10 (Fast)"])
+        configurePopup(encoderPopup)
+        encoderPopup.addItems(withTitles: ["", ""])
         encoderPopup.target = self
         encoderPopup.action = #selector(encoderChanged(_:))
 
+        let crfFormatter = NumberFormatter()
+        crfFormatter.numberStyle = .decimal
+        crfFormatter.locale = Locale(identifier: "en_US_POSIX")
+        crfFormatter.minimum = NSNumber(value: RunOptions.minCRF)
+        crfFormatter.maximum = NSNumber(value: RunOptions.maxCRF)
+        crfFormatter.minimumFractionDigits = 0
+        crfFormatter.maximumFractionDigits = 2
+        crfFormatter.usesGroupingSeparator = false
+
+        crfField.translatesAutoresizingMaskIntoConstraints = false
+        crfField.usesSingleLineMode = true
+        crfField.lineBreakMode = .byTruncatingTail
         crfField.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
         crfField.alignment = .right
+        crfField.formatter = crfFormatter
         crfField.delegate = self
-        crfField.widthAnchor.constraint(equalToConstant: 64).isActive = true
 
         crfStepper.minValue = RunOptions.minCRF
         crfStepper.maxValue = RunOptions.maxCRF
@@ -779,8 +1455,14 @@ private final class VideoSettingsViewController: NSViewController, NSTextFieldDe
 
         let crfRow = NSStackView(views: [crfField, crfStepper])
         crfRow.orientation = .horizontal
+        crfRow.alignment = .centerY
         crfRow.spacing = 6
 
+        vtHintLabel.font = .systemFont(ofSize: 11)
+        vtHintLabel.textColor = .secondaryLabelColor
+        vtHintLabel.preferredMaxLayoutWidth = SettingsLayout.valueColumnWidth
+
+        configurePopup(presetPopup)
         for preset in X265Preset.allCases {
             presetPopup.addItem(withTitle: preset.rawValue)
         }
@@ -810,59 +1492,101 @@ private final class VideoSettingsViewController: NSViewController, NSTextFieldDe
         paramsScrollView.borderType = .bezelBorder
         paramsScrollView.documentView = paramsTextView
 
+        paramsTitleLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        paramsTitleLabel.textColor = .labelColor
+
         resetPresetParamsButton.bezelStyle = .push
         resetPresetParamsButton.controlSize = .small
         resetPresetParamsButton.target = self
         resetPresetParamsButton.action = #selector(resetX265ParamsToPresetDefault(_:))
 
-        fingerprintLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
-        fingerprintLabel.textColor = .tertiaryLabelColor
-        fingerprintLabel.stringValue = "EncodeDefaults SHA-256: \(RunOptions.encodeDefaultsFingerprint)"
-
-        let grid = NSGridView(views: [
-            [NSGridCell.emptyContentView, restorationCheck],
-            [NSGridCell.emptyContentView, hardSubCheck],
-            [NSGridCell.emptyContentView, effectCardsCheck],
-            [makeFormLabel("Resolution"), resolutionPopup],
-            [makeFormLabel("Upscale Precision"), precisionPopup],
-            [makeFormLabel("Video Encoder"), encoderPopup],
-            [makeFormLabel("CRF"), crfRow],
-            [makeFormLabel("Preset"), presetPopup],
+        // Assemble Section 1: Video
+        let togglesStack = NSStackView(views: [
+            restorationCheck,
+            hardSubCheck,
+            effectCardsCheck,
         ])
-        grid.column(at: 0).xPlacement = .trailing
-        grid.rowSpacing = 9
-        grid.columnSpacing = 12
+        togglesStack.orientation = .vertical
+        togglesStack.alignment = .leading
+        togglesStack.spacing = 8
+
+        let videoGrid = NSGridView(views: [
+            [resolutionLabel, resolutionPopup],
+            [precisionLabel, precisionPopup],
+        ])
+        configureFormGrid(videoGrid)
+        precisionRow = videoGrid.row(at: 1)
+
+        // Assemble Section 2: Encoding
+        let encodingGrid = NSGridView(views: [
+            [encoderLabel, encoderPopup],
+            [crfLabel, crfRow],
+            [NSGridCell.emptyContentView, vtHintLabel],
+        ])
+        configureFormGrid(encodingGrid)
+        encodingGrid.row(at: 1).rowAlignment = .none
+        encodingGrid.row(at: 1).yPlacement = .center
+        vtHintRow = encodingGrid.row(at: 2)
+        vtHintRow?.rowAlignment = .none
+        vtHintRow?.yPlacement = .top
+        vtHintRow?.topPadding = 0
+
+        // Assemble Dynamic Section 3: x265 Preset + Parameters
+        let presetGrid = NSGridView(views: [
+            [presetLabel, presetPopup],
+        ])
+        configureFormGrid(presetGrid)
 
         let paramsHeaderRow = NSStackView(views: [
-            makeFormLabel("x265 Parameters (one per line)"),
-            NSView(),
+            paramsTitleLabel,
+            makeFlexibleSpacer(),
             resetPresetParamsButton,
         ])
         paramsHeaderRow.orientation = .horizontal
         paramsHeaderRow.alignment = .centerY
+        paramsHeaderRow.spacing = 8
 
-        let sep = makeSep()
-        let stack = NSStackView(views: [
-            grid,
-            sep,
-            paramsHeaderRow,
-            paramsScrollView,
-            fingerprintLabel,
-        ])
+        x265SectionStack.translatesAutoresizingMaskIntoConstraints = false
+        x265SectionStack.orientation = .vertical
+        x265SectionStack.alignment = .leading
+        x265SectionStack.spacing = 10
+        x265SectionStack.detachesHiddenViews = true
+        x265SectionStack.addArrangedSubview(presetGrid)
+        x265SectionStack.addArrangedSubview(paramsHeaderRow)
+        x265SectionStack.addArrangedSubview(paramsScrollView)
+
+        let sep = makeSeparator()
+
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
+        stack.detachesHiddenViews = true
+        stack.addArrangedSubview(videoSectionHeader)
+        stack.addArrangedSubview(togglesStack)
+        stack.addArrangedSubview(videoGrid)
+        stack.addArrangedSubview(sep)
+        stack.addArrangedSubview(encodingSectionHeader)
+        stack.addArrangedSubview(encodingGrid)
+        stack.addArrangedSubview(x265SectionStack)
+        stack.setCustomSpacing(12, after: togglesStack)
+        stack.setCustomSpacing(14, after: videoGrid)
+        stack.setCustomSpacing(14, after: sep)
         root.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: SettingsLayout.horizontalPadding),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -SettingsLayout.horizontalPadding),
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: SettingsLayout.verticalPadding),
+            videoGrid.widthAnchor.constraint(equalTo: stack.widthAnchor),
             sep.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            paramsHeaderRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            paramsScrollView.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            paramsScrollView.heightAnchor.constraint(equalToConstant: 120),
+            encodingGrid.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            crfField.widthAnchor.constraint(equalToConstant: 64),
+            x265SectionStack.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            presetGrid.widthAnchor.constraint(equalTo: x265SectionStack.widthAnchor),
+            paramsHeaderRow.widthAnchor.constraint(equalTo: x265SectionStack.widthAnchor),
+            paramsScrollView.widthAnchor.constraint(equalTo: x265SectionStack.widthAnchor),
+            paramsScrollView.heightAnchor.constraint(equalToConstant: 116),
         ])
 
         observerIDs.append(store.observeSettings { [weak self] in self?.syncFromStore() })
@@ -870,19 +1594,61 @@ private final class VideoSettingsViewController: NSViewController, NSTextFieldDe
         syncFromStore()
     }
 
+    func fittedContentHeight() -> CGFloat {
+        _ = view
+        view.setFrameSize(NSSize(width: SettingsLayout.windowWidth, height: max(view.frame.height, 300)))
+        view.layoutSubtreeIfNeeded()
+        return stack.fittingSize.height + (SettingsLayout.verticalPadding * 2)
+    }
+
     func reapplyLocalization() {
         guard isViewLoaded else { return }
         let loc = store.localization
+
+        videoSectionHeader.stringValue = loc.gui("VIDEO_SECTION")
         restorationCheck.title = loc.gui("APPLY_VAPOUR_SYNTH")
         restorationCheck.toolTip = loc.gui("APPLY_VAPOUR_SYNTH_TIP")
         hardSubCheck.title = loc.gui("HARD_SUB")
         hardSubCheck.toolTip = loc.gui("HARD_SUB_TIP")
         effectCardsCheck.title = loc.gui("EFFECT_CARDS")
         effectCardsCheck.toolTip = loc.gui("EFFECT_CARDS_TIP")
+
+        resolutionLabel.stringValue = formLabelText(loc.gui("RESOLUTION"))
         resolutionPopup.toolTip = loc.gui("RESOLUTION_TIP")
+        let selectedRes = resolutionPopup.indexOfSelectedItem
+        resolutionPopup.item(at: 0)?.title = loc.gui("MAC_VIDEO_RES_1080P")
+        resolutionPopup.item(at: 1)?.title = loc.gui("MAC_VIDEO_RES_1440P")
+        resolutionPopup.item(at: 2)?.title = loc.gui("MAC_VIDEO_RES_2160P")
+        if selectedRes >= 0 {
+            resolutionPopup.selectItem(at: selectedRes)
+        }
+
+        precisionLabel.stringValue = formLabelText(loc.gui("MAC_VIDEO_UPSCALE_PRECISION"))
+        let selectedPrec = precisionPopup.indexOfSelectedItem
+        precisionPopup.item(at: 0)?.title = loc.gui("MAC_VIDEO_PRECISION_FP32")
+        precisionPopup.item(at: 1)?.title = loc.gui("MAC_VIDEO_PRECISION_FP16")
+        if selectedPrec >= 0 {
+            precisionPopup.selectItem(at: selectedPrec)
+        }
+
+        encodingSectionHeader.stringValue = loc.gui("MAC_VIDEO_SECTION_ENCODING")
+        encoderLabel.stringValue = formLabelText(loc.gui("MAC_VIDEO_ENCODER"))
+        let selectedEnc = encoderPopup.indexOfSelectedItem
+        encoderPopup.item(at: 0)?.title = loc.gui("MAC_VIDEO_ENCODER_X265")
+        encoderPopup.item(at: 1)?.title = loc.gui("MAC_VIDEO_ENCODER_VIDEOTOOLBOX")
+        if selectedEnc >= 0 {
+            encoderPopup.selectItem(at: selectedEnc)
+        }
+
+        crfLabel.stringValue = formLabelText(loc.gui("CRF"))
         crfField.toolTip = loc.gui("CRF_TIP")
+        vtHintLabel.stringValue = loc.gui("MAC_VIDEO_VT_CRF_HINT")
+
+        presetLabel.stringValue = formLabelText(loc.gui("PRESET"))
         presetPopup.toolTip = loc.gui("PRESET_TIP")
+        paramsTitleLabel.stringValue = loc.gui("MAC_VIDEO_X265_PARAMS_LABEL")
         paramsTextView.toolTip = loc.gui("X265_PARAMS_TIP")
+        resetPresetParamsButton.title = loc.gui("MAC_VIDEO_RESET_PRESET_DEFAULT")
     }
 
     func flushPendingEdits() {
@@ -897,6 +1663,10 @@ private final class VideoSettingsViewController: NSViewController, NSTextFieldDe
         defer { isUpdatingControls = false }
 
         let opts = store.settings.options
+        let prevPrecisionHidden = precisionRow?.isHidden ?? false
+        let prevVTHintHidden = vtHintRow?.isHidden ?? false
+        let prevX265Hidden = x265SectionStack.isHidden
+
         restorationCheck.state = opts.applyRestoration ? .on : .off
         hardSubCheck.state = opts.hardSub ? .on : .off
         effectCardsCheck.state = opts.effectCards ? .on : .off
@@ -908,18 +1678,25 @@ private final class VideoSettingsViewController: NSViewController, NSTextFieldDe
         }
         precisionPopup.selectItem(at: opts.upscalePrecision == .fp16 ? 1 : 0)
         precisionPopup.isEnabled = opts.upscales
+        precisionRow?.isHidden = !opts.upscales
 
         encoderPopup.selectItem(at: opts.encoderMode == .videoToolboxFast ? 1 : 0)
         encoderPopup.isEnabled = opts.reencodes
 
-        // Exact upstream parity: x265 controls enabled strictly when `reencodes == true` (NOT by effectCards alone).
-        let x265Enabled = opts.reencodes && opts.encoderMode == .libx265
         crfField.isEnabled = opts.reencodes
         crfStepper.isEnabled = opts.reencodes
-        presetPopup.isEnabled = x265Enabled
-        paramsTextView.isEditable = x265Enabled
-        paramsTextView.textColor = x265Enabled ? .labelColor : .tertiaryLabelColor
-        resetPresetParamsButton.isEnabled = x265Enabled && opts.x265Params != nil
+
+        let showVTHint = opts.reencodes && opts.encoderMode == .videoToolboxFast
+        vtHintRow?.isHidden = !showVTHint
+
+        // Exact upstream parity: x265 controls enabled & visible strictly when `reencodes && libx265`
+        // (NOT by effectCards alone and collapsed cleanly when VideoToolbox or lossless is active).
+        let showX265Section = opts.reencodes && opts.encoderMode == .libx265
+        x265SectionStack.isHidden = !showX265Section
+        presetPopup.isEnabled = showX265Section
+        paramsTextView.isEditable = showX265Section
+        paramsTextView.textColor = showX265Section ? .labelColor : .tertiaryLabelColor
+        resetPresetParamsButton.isEnabled = showX265Section && opts.x265Params != nil
 
         if crfField.currentEditor() == nil {
             crfField.stringValue = RunOptions.formatCRF(opts.effectiveCRF)
@@ -933,6 +1710,12 @@ private final class VideoSettingsViewController: NSViewController, NSTextFieldDe
         // Only overwrite paramsTextView when it is NOT first responder (no typing clobber!).
         if view.window?.firstResponder !== paramsTextView {
             paramsTextView.string = opts.x265ParamLines
+        }
+
+        if prevPrecisionHidden != (precisionRow?.isHidden ?? false)
+            || prevVTHintHidden != (vtHintRow?.isHidden ?? false)
+            || prevX265Hidden != x265SectionStack.isHidden {
+            onPreferredSizeDidChange?()
         }
     }
 
@@ -948,7 +1731,12 @@ private final class VideoSettingsViewController: NSViewController, NSTextFieldDe
     private func commitCRFText() {
         let trimmed = crfField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if let parsed = Double(trimmed), parsed.isFinite {
-            store.updateSettings { $0.options.effectiveCRF = parsed }
+            let clamped = min(max(parsed, RunOptions.minCRF), RunOptions.maxCRF)
+            if clamped != store.settings.options.effectiveCRF {
+                store.updateSettings { $0.options.effectiveCRF = clamped }
+            } else {
+                crfField.stringValue = RunOptions.formatCRF(clamped)
+            }
         } else {
             crfField.stringValue = RunOptions.formatCRF(store.settings.options.effectiveCRF)
         }
@@ -957,6 +1745,7 @@ private final class VideoSettingsViewController: NSViewController, NSTextFieldDe
     private func commitX265ParamsText() {
         guard !isUpdatingControls else { return }
         let currentText = paramsTextView.string
+        guard currentText != store.settings.options.x265ParamLines else { return }
         store.updateSettings { s in
             s.options.x265ParamLines = currentText
         }
@@ -1019,18 +1808,65 @@ private final class VideoSettingsViewController: NSViewController, NSTextFieldDe
 
 // MARK: - Shared Form Helpers
 
+private func formLabelText(_ text: String) -> String {
+    "\(text):"
+}
+
 @MainActor
-private func makeFormLabel(_ text: String) -> NSTextField {
-    let lbl = NSTextField(labelWithString: "\(text):")
+private func makeFormLabel(_ text: String = "") -> NSTextField {
+    let lbl = NSTextField(labelWithString: text)
     lbl.font = .systemFont(ofSize: 12.5, weight: .regular)
     lbl.alignment = .right
+    lbl.lineBreakMode = .byTruncatingTail
     return lbl
 }
 
 @MainActor
-private func makeSep() -> NSBox {
+private func makeValueLabel(_ text: String = "") -> NSTextField {
+    let lbl = NSTextField(wrappingLabelWithString: text)
+    lbl.font = .systemFont(ofSize: 12.5, weight: .regular)
+    lbl.textColor = .labelColor
+    lbl.preferredMaxLayoutWidth = SettingsLayout.valueColumnWidth
+    return lbl
+}
+
+@MainActor
+private func makeSectionHeader(_ text: String = "") -> NSTextField {
+    let lbl = NSTextField(labelWithString: text)
+    lbl.font = .systemFont(ofSize: 11, weight: .semibold)
+    lbl.textColor = .secondaryLabelColor
+    return lbl
+}
+
+@MainActor
+private func configureFormGrid(_ grid: NSGridView) {
+    grid.translatesAutoresizingMaskIntoConstraints = false
+    grid.columnSpacing = SettingsLayout.gridColumnSpacing
+    grid.rowSpacing = SettingsLayout.gridRowSpacing
+    grid.column(at: 0).width = SettingsLayout.labelColumnWidth
+    grid.column(at: 0).xPlacement = .trailing
+    grid.column(at: 1).xPlacement = .leading
+    grid.rowAlignment = .firstBaseline
+}
+
+@MainActor
+private func configurePopup(_ popup: NSPopUpButton) {
+    popup.translatesAutoresizingMaskIntoConstraints = false
+    popup.widthAnchor.constraint(equalToConstant: SettingsLayout.popupWidth).isActive = true
+}
+
+@MainActor
+private func makeSeparator() -> NSBox {
     let box = NSBox()
     box.boxType = .separator
     box.translatesAutoresizingMaskIntoConstraints = false
     return box
+}
+
+@MainActor
+private func makeFlexibleSpacer() -> NSView {
+    let spacer = NSView()
+    spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+    spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+    return spacer
 }

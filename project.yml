@@ -41,6 +41,8 @@ targets:
     deploymentTarget: "27.0"
     sources:
       - path: App/Sources
+      - path: App/Resources/AppIcon.icon
+        buildPhase: resources
       - path: App/Resources/Assets.xcassets
         buildPhase: resources
       - path: App/Resources/Models/ArtCNN_R8F64.onnx

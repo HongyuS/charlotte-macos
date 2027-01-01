@@ -5,15 +5,43 @@ import CharlotteEngine
 import CharlotteResources
 import Foundation
 
+/// Window subclass forwarding file-URL drag sessions to the pass-through `DropHostView` overlay
+/// while keeping `window.contentViewController = mainSplitViewController` intact for the AppKit responder chain.
+@MainActor
+private final class CharlotteMainWindow: NSWindow, NSDraggingDestination {
+    weak var draggingHandler: (any NSDraggingDestination)?
+
+    func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        draggingHandler?.draggingEntered?(sender) ?? []
+    }
+
+    func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        draggingHandler?.draggingUpdated?(sender) ?? []
+    }
+
+    func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        draggingHandler?.draggingExited?(sender)
+    }
+
+    func draggingEnded(_ sender: any NSDraggingInfo) {
+        draggingHandler?.draggingEnded?(sender)
+    }
+
+    func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        draggingHandler?.performDragOperation?(sender) ?? false
+    }
+}
+
 /// Main desktop window controller implementing macOS 27 Apple HIG chrome:
 /// - Unified Liquid Glass `NSToolbar` with `NSSearchToolbarItem`, `NSMenuToolbarItem`, `NSItemBadge`,
 ///   and `NSToolbarToggleInspectorItemIdentifier`
-/// - Dynamic `window.subtitle`
+/// - Dynamic localized `window.subtitle`
 /// - Window-level drag-and-drop overlay (`NSGlassEffectView` + concentric corner radius)
-/// - Full responder-chain menu actions & `NSMenuItemValidation`
+/// - Full responder-chain menu actions, `NSMenuItemValidation`, and `NSToolbarItemValidation`
 @MainActor
 public final class MainWindowController: NSWindowController,
     NSToolbarDelegate,
+    NSToolbarItemValidation,
     NSSearchFieldDelegate,
     NSWindowDelegate,
     NSMenuItemValidation
@@ -57,7 +85,7 @@ public final class MainWindowController: NSWindowController,
         self.mainSplitViewController = MainSplitViewController(store: store)
 
         let defaultSize = NSSize(width: 1180, height: 800)
-        let window = NSWindow(
+        let window = CharlotteMainWindow(
             contentRect: NSRect(origin: .zero, size: defaultSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -74,7 +102,7 @@ public final class MainWindowController: NSWindowController,
         super.init(window: window)
         window.delegate = self
 
-        configureContentView(in: window)
+        configureContentView(in: window, defaultSize: defaultSize)
         configureToolbar(on: window)
         wireChildCallbacks()
         bindStore()
@@ -101,7 +129,12 @@ public final class MainWindowController: NSWindowController,
 
     // MARK: - Setup
 
-    private func configureContentView(in window: NSWindow) {
+    private func configureContentView(in window: CharlotteMainWindow, defaultSize: NSSize) {
+        // Assign contentViewController directly so AppKit's responder chain always flows
+        // MainSplitViewController -> NSWindow -> MainWindowController and `.toggleInspector` never disables.
+        window.contentViewController = mainSplitViewController
+        window.setContentSize(defaultSize)
+
         dropHostView.translatesAutoresizingMaskIntoConstraints = false
         dropHostView.canAcceptDrop = { [weak self] in
             self?.store.canRunEngine ?? false
@@ -110,19 +143,20 @@ public final class MainWindowController: NSWindowController,
             self?.store.addURLs(urls)
         }
 
-        let splitView = mainSplitViewController.view
-        splitView.translatesAutoresizingMaskIntoConstraints = false
-        dropHostView.addSubview(splitView)
-        dropHostView.ensureOverlayOnTop()
+        let hostContainer = mainSplitViewController.view
+        if hostContainer !== mainSplitViewController.splitView {
+            hostContainer.addSubview(dropHostView, positioned: .above, relativeTo: nil)
+            NSLayoutConstraint.activate([
+                dropHostView.leadingAnchor.constraint(equalTo: hostContainer.leadingAnchor),
+                dropHostView.trailingAnchor.constraint(equalTo: hostContainer.trailingAnchor),
+                dropHostView.topAnchor.constraint(equalTo: hostContainer.topAnchor),
+                dropHostView.bottomAnchor.constraint(equalTo: hostContainer.bottomAnchor),
+            ])
+            dropHostView.ensureOverlayOnTop()
+        }
 
-        NSLayoutConstraint.activate([
-            splitView.leadingAnchor.constraint(equalTo: dropHostView.leadingAnchor),
-            splitView.trailingAnchor.constraint(equalTo: dropHostView.trailingAnchor),
-            splitView.topAnchor.constraint(equalTo: dropHostView.topAnchor),
-            splitView.bottomAnchor.constraint(equalTo: dropHostView.bottomAnchor),
-        ])
-
-        window.contentView = dropHostView
+        window.registerForDraggedTypes([.fileURL])
+        window.draggingHandler = dropHostView
     }
 
     private func configureToolbar(on window: NSWindow) {
@@ -221,32 +255,59 @@ public final class MainWindowController: NSWindowController,
         window?.title = "Charlotte"
         dropHostView.updateOverlayCopy(title: loc.gui("DROP_TITLE"), hint: loc.gui("DROP_HINT"))
 
-        openFolderItem?.label = loc.gui("OPEN_FOLDER")
-        openFolderItem?.paletteLabel = loc.gui("OPEN_FOLDER")
-        openFolderItem?.toolTip = loc.gui("OPEN_FOLDER")
+        let openFolderTitle = loc.gui("OPEN_FOLDER")
+        openFolderItem?.label = openFolderTitle
+        openFolderItem?.paletteLabel = openFolderTitle
+        openFolderItem?.toolTip = openFolderTitle
+        openFolderItem?.image = NSImage(systemSymbolName: "folder", accessibilityDescription: openFolderTitle)
 
-        loadFromGameItem?.label = loc.gui("LOAD_FROM_GAME")
-        loadFromGameItem?.paletteLabel = loc.gui("LOAD_FROM_GAME")
-        loadFromGameItem?.toolTip = loc.gui("LOAD_FROM_GAME")
+        let loadFromGameTitle = loc.gui("LOAD_FROM_GAME")
+        loadFromGameItem?.label = loadFromGameTitle
+        loadFromGameItem?.paletteLabel = loadFromGameTitle
+        loadFromGameItem?.toolTip = loadFromGameTitle
+        loadFromGameItem?.image = NSImage(systemSymbolName: "gamecontroller", accessibilityDescription: loadFromGameTitle)
 
-        addFilesItem?.label = loc.gui("ADD_FILES")
-        addFilesItem?.paletteLabel = loc.gui("ADD_FILES")
-        addFilesItem?.toolTip = loc.gui("ADD_FILES")
+        let addFilesTitle = loc.gui("ADD_FILES")
+        addFilesItem?.label = addFilesTitle
+        addFilesItem?.paletteLabel = addFilesTitle
+        addFilesItem?.toolTip = addFilesTitle
+        addFilesItem?.image = NSImage(systemSymbolName: "doc.badge.plus", accessibilityDescription: addFilesTitle)
 
-        moreToolbarItem?.label = loc.gui("MORE_TIP")
-        moreToolbarItem?.paletteLabel = loc.gui("MORE_TIP")
-        moreToolbarItem?.toolTip = loc.gui("MORE_TIP")
+        let filterLabel = loc.gui("MAC_TOOLBAR_FILTER_LABEL")
+        searchToolbarItem?.label = filterLabel
+        searchToolbarItem?.paletteLabel = filterLabel
+        searchToolbarItem?.searchField.placeholderString = loc.gui("MAC_TOOLBAR_FILTER_PLACEHOLDER")
 
-        toggleLogItem?.label = loc.gui("LOG")
-        toggleLogItem?.paletteLabel = loc.gui("LOG")
-        toggleLogItem?.toolTip = "\(loc.gui("LOG")) (⌥⌘L)"
+        let moreTitle = loc.gui("MORE_TIP")
+        moreToolbarItem?.label = moreTitle
+        moreToolbarItem?.paletteLabel = moreTitle
+        moreToolbarItem?.toolTip = moreTitle
+        moreToolbarItem?.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: moreTitle)
 
-        settingsItem?.label = loc.gui("SETTINGS_TITLE")
-        settingsItem?.paletteLabel = loc.gui("SETTINGS_TITLE")
+        let logTitle = loc.gui("LOG")
+        toggleLogItem?.label = logTitle
+        toggleLogItem?.paletteLabel = logTitle
+        toggleLogItem?.toolTip = "\(logTitle) (⌥⌘L)"
+        toggleLogItem?.image = NSImage(systemSymbolName: "rectangle.bottomthird.inset.filled", accessibilityDescription: logTitle)
+
+        let settingsTitle = loc.gui("SETTINGS_TITLE")
+        settingsItem?.label = settingsTitle
+        settingsItem?.paletteLabel = settingsTitle
         settingsItem?.toolTip = loc.gui("SETTINGS_TIP")
+        settingsItem?.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: settingsTitle)
 
-        retryFailedItem?.label = loc.gui("RETRY_FAILED")
-        retryFailedItem?.paletteLabel = loc.gui("RETRY_FAILED")
+        let retryTitle = loc.gui("RETRY_FAILED")
+        retryFailedItem?.label = retryTitle
+        retryFailedItem?.paletteLabel = retryTitle
+        retryFailedItem?.toolTip = retryTitle
+        retryFailedItem?.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: retryTitle)
+
+        let inspectorTitle = loc.gui("MAC_TOOLBAR_INSPECTOR_LABEL")
+        if let inspectorToolbarItem = toolbar?.items.first(where: { $0.itemIdentifier == .toggleInspector }) {
+            inspectorToolbarItem.label = inspectorTitle
+            inspectorToolbarItem.paletteLabel = inspectorTitle
+            inspectorToolbarItem.toolTip = inspectorTitle
+        }
 
         rebuildMoreMenu()
         rebuildLoadFromGameMenu()
@@ -254,23 +315,39 @@ public final class MainWindowController: NSWindowController,
 
     private func updateWindowSubtitleAndToolbar() {
         guard let window else { return }
+        let loc = store.localization
         let total = store.allItems.count
         let checked = store.checkedItems.count
 
         if store.isRunningJobs {
             let current = min(store.activeRunCompletedJobs + 1, max(1, store.activeRunTotalJobs))
-            let verb = (store.activity == .cracking) ? "Recovering keys" : "Processing"
-            window.subtitle = "\(verb) \(current) of \(store.activeRunTotalJobs)…"
+            let subtitleKey = (store.activity == .cracking)
+                ? "MAC_WINDOW_SUBTITLE_RECOVERING"
+                : "MAC_WINDOW_SUBTITLE_PROCESSING"
+            window.subtitle = loc.gui(subtitleKey, values: [
+                "current": String(current),
+                "total": String(store.activeRunTotalJobs),
+            ])
         } else if store.activity == .probing {
-            window.subtitle = "Probing \(total) files…"
+            window.subtitle = loc.gui("MAC_WINDOW_SUBTITLE_PROBING", values: [
+                "total": String(total),
+            ])
         } else if total == 0 {
             window.subtitle = ""
         } else if store.isFilterActive {
-            window.subtitle = "\(store.visibleItems.count) of \(total) matching"
+            window.subtitle = loc.gui("MAC_WINDOW_SUBTITLE_MATCHING", values: [
+                "visible": String(store.visibleItems.count),
+                "total": String(total),
+            ])
         } else if checked > 0 {
-            window.subtitle = "\(total) files · \(checked) checked"
+            window.subtitle = loc.gui("MAC_WINDOW_SUBTITLE_FILES_CHECKED", values: [
+                "total": String(total),
+                "checked": String(checked),
+            ])
         } else {
-            window.subtitle = "\(total) files"
+            window.subtitle = loc.gui("MAC_WINDOW_SUBTITLE_FILES", values: [
+                "total": String(total),
+            ])
         }
 
         let idle = store.canRunEngine
@@ -278,6 +355,7 @@ public final class MainWindowController: NSWindowController,
         loadFromGameItem?.isEnabled = idle
         addFilesItem?.isEnabled = idle
         retryFailedItem?.isEnabled = idle && !store.failedItems.isEmpty
+        loadFromGameItem?.menu.update()
 
         if !store.isFilterActive, let field = searchToolbarItem?.searchField, !field.stringValue.isEmpty {
             field.stringValue = ""
@@ -378,10 +456,12 @@ public final class MainWindowController: NSWindowController,
 
         case ToolbarID.search:
             let item = NSSearchToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = loc.gui("MAC_TOOLBAR_FILTER_LABEL")
+            item.paletteLabel = loc.gui("MAC_TOOLBAR_FILTER_LABEL")
             item.preferredWidthForSearchField = 220
             item.resignsFirstResponderWithCancel = true
             item.searchField.delegate = self
-            item.searchField.placeholderString = "Filter queue…"
+            item.searchField.placeholderString = loc.gui("MAC_TOOLBAR_FILTER_PLACEHOLDER")
             searchToolbarItem = item
             return item
 
@@ -473,18 +553,26 @@ public final class MainWindowController: NSWindowController,
 
     private func rebuildLoadFromGameMenu() {
         guard let loadFromGameItem else { return }
+        let loc = store.localization
         let menu = NSMenu()
         let installs = store.discoveredGameInstalls
 
         if installs.isEmpty {
-            let empty = NSMenuItem(title: store.localization.gui("GAME_NOT_FOUND_MESSAGE"), action: nil, keyEquivalent: "")
+            let empty = NSMenuItem(title: loc.gui("GAME_NOT_FOUND_MESSAGE"), action: nil, keyEquivalent: "")
             empty.isEnabled = false
             menu.addItem(empty)
         } else {
             for install in installs {
-                let regionBadge = install.region == .cn ? "CN" : "Global"
-                let title = "\(regionBadge) · \(install.gameDirectory.lastPathComponent)"
-                let target = MenuClosureTarget { [weak self] in
+                let regionBadge = install.region == .cn
+                    ? loc.gui("MAC_GAME_REGION_CN")
+                    : loc.gui("MAC_GAME_REGION_GLOBAL")
+                let sourceBadge = install.isManual
+                    ? loc.gui("MAC_GAME_SOURCE_MANUAL")
+                    : loc.gui("MAC_GAME_SOURCE_AUTO")
+                let title = "\(regionBadge) · \(sourceBadge) · \(install.gameDirectory.lastPathComponent)"
+                let target = MenuClosureTarget(
+                    validator: { [weak self] in self?.store.canRunEngine ?? false }
+                ) { [weak self] in
                     self?.loadCutscenes(from: install)
                 }
                 let item = NSMenuItem(title: title, action: #selector(MenuClosureTarget.invoke), keyEquivalent: "")
@@ -500,7 +588,11 @@ public final class MainWindowController: NSWindowController,
             }
         }
         menu.addItem(.separator())
-        let refresh = NSMenuItem(title: "Refresh Game Installations", action: #selector(refreshGameDiscovery(_:)), keyEquivalent: "")
+        let refresh = NSMenuItem(
+            title: loc.gui("MAC_GAME_REFRESH_INSTALLATIONS"),
+            action: #selector(refreshGameDiscovery(_:)),
+            keyEquivalent: ""
+        )
         refresh.target = self
         menu.addItem(refresh)
 
@@ -536,6 +628,24 @@ public final class MainWindowController: NSWindowController,
 
     // MARK: - Responder Chain Actions & Validation
 
+    public func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
+        switch item.action {
+        case #selector(openFolder(_:)),
+             #selector(loadFromGame(_:)),
+             #selector(addFiles(_:)):
+            return store.canRunEngine
+        case #selector(retryFailed(_:)):
+            return store.canRunEngine && !store.failedItems.isEmpty
+        case #selector(toggleInspector(_:)),
+             #selector(toggleInspectorPane(_:)),
+             #selector(toggleLogDrawer(_:)),
+             #selector(openSettings(_:)):
+            return true
+        default:
+            return true
+        }
+    }
+
     public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(openFolder(_:)),
@@ -569,6 +679,9 @@ public final class MainWindowController: NSWindowController,
             return !store.isRunningJobs && !store.visibleItems.isEmpty
         case #selector(removeSelectedItems(_:)):
             return store.canRunEngine && !store.selectedItemIDs.isEmpty
+        case #selector(toggleInspector(_:)),
+             #selector(toggleInspectorPane(_:)):
+            return true
         default:
             return true
         }
@@ -589,7 +702,8 @@ public final class MainWindowController: NSWindowController,
         panel.beginSheetModal(for: window) { [weak self] resp in
             guard resp == .OK, let url = panel.url else { return }
             Task { @MainActor [weak self] in
-                self?.store.addURLs([url], replaceExisting: true)
+                guard let self, self.store.canRunEngine else { return }
+                self.store.addURLs([url], replaceExisting: true)
             }
         }
     }
@@ -604,7 +718,8 @@ public final class MainWindowController: NSWindowController,
         panel.beginSheetModal(for: window) { [weak self] resp in
             guard resp == .OK, !panel.urls.isEmpty else { return }
             Task { @MainActor [weak self] in
-                self?.store.addURLs(panel.urls, replaceExisting: false)
+                guard let self, self.store.canRunEngine else { return }
+                self.store.addURLs(panel.urls, replaceExisting: false)
             }
         }
     }
@@ -622,8 +737,14 @@ public final class MainWindowController: NSWindowController,
     }
 
     private func loadCutscenes(from install: DiscoveredGameInstall) {
+        guard store.canRunEngine else { return }
         guard let videoDir = install.videoDirectory else {
-            store.appendLog(level: .warning, message: "No VideoAssets/StandaloneWindows64 folder found in \(install.gameDirectory.path).")
+            store.appendLog(
+                level: .warning,
+                message: store.localization.gui("MAC_GAME_NO_VIDEO_ASSETS_LOG", values: [
+                    "path": install.gameDirectory.path,
+                ])
+            )
             return
         }
         store.addURLs([videoDir], replaceExisting: true)
@@ -691,6 +812,10 @@ public final class MainWindowController: NSWindowController,
     @objc public func toggleLogDrawer(_ sender: Any?) {
         mainSplitViewController.workspaceSplitViewController.toggleLogDrawer(animated: true)
         updateLogBadge()
+    }
+
+    @objc public func toggleInspector(_ sender: Any?) {
+        mainSplitViewController.toggleInspector(sender)
     }
 
     @objc public func toggleInspectorPane(_ sender: Any?) {

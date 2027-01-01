@@ -311,6 +311,101 @@ struct WineGameDiscoveryTests {
         #expect(WineGameDiscovery.validateGameDirectory(decoyHSR, source: .explicitOverride) == nil)
     }
 
+    @Test func `Multi-directory explicitGameDirectories discovers CN and Global simultaneously and deduplicates with auto tiers`() throws {
+        let root = try TestFixtures.makeTempDirectory(prefix: "MultiExplicitDiscovery")
+        defer { TestFixtures.removeTempDirectory(root) }
+
+        let home = root.appendingPathComponent("Home", isDirectory: true)
+        let appSupport = home.appendingPathComponent("Library/Application Support", isDirectory: true)
+        try FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+
+        func makeGameDir(_ relPath: String, dataFolder: String) throws -> URL {
+            let dir = root.appendingPathComponent(relPath, isDirectory: true)
+            let videoDir = dir.appendingPathComponent(
+                "\(dataFolder)/StreamingAssets/VideoAssets/StandaloneWindows64",
+                isDirectory: true
+            )
+            try FileManager.default.createDirectory(at: videoDir, withIntermediateDirectories: true)
+            return dir
+        }
+
+        let manualCN = try makeGameDir("Custom/CN_Game", dataFolder: "YuanShen_Data")
+        let manualGlobal = try makeGameDir("Custom/OS_Game", dataFolder: "GenshinImpact_Data")
+        let autoCN = try makeGameDir("Home/Games/Genshin Impact/CN_Game", dataFolder: "YuanShen_Data")
+        let invalidFolder = root.appendingPathComponent("Custom/NotGenshin", isDirectory: true)
+        try FileManager.default.createDirectory(at: invalidFolder, withIntermediateDirectories: true)
+
+        // Include duplicate manualCN and overlapping autoCN in explicitGameDirectories.
+        let config = WineGameDiscovery.Configuration(
+            explicitGameDirectories: [manualCN, manualGlobal, manualCN, invalidFolder],
+            environment: [:],
+            homeDirectory: home,
+            applicationSupportDirectory: appSupport,
+            runningProcessesProvider: { [] }
+        )
+        #expect(config.explicitGameDirectory == manualCN)
+
+        let discovery = WineGameDiscovery(configuration: config)
+        let installs = discovery.discoverInstalls()
+
+        #expect(installs.count == 3)
+        #expect(installs[0].gameDirectory == CharlotteFileOps.canonicalURL(for: manualCN))
+        #expect(installs[0].region == .cn)
+        #expect(installs[0].isManual)
+        #expect(!installs[0].isAutoDetected)
+
+        #expect(installs[1].gameDirectory == CharlotteFileOps.canonicalURL(for: manualGlobal))
+        #expect(installs[1].region == .global)
+        #expect(installs[1].isManual)
+
+        #expect(installs[2].gameDirectory == CharlotteFileOps.canonicalURL(for: autoCN))
+        #expect(installs[2].region == .cn)
+        #expect(installs[2].isAutoDetected)
+        #expect(!installs[2].isManual)
+
+        // When a manual directory duplicates an auto-detected path, it deduplicates cleanly (Tier 1 wins).
+        let overlapDiscovery = WineGameDiscovery(
+            configuration: .init(
+                explicitGameDirectories: [autoCN, manualGlobal],
+                environment: [:],
+                homeDirectory: home,
+                applicationSupportDirectory: appSupport,
+                runningProcessesProvider: { [] }
+            )
+        )
+        let overlapInstalls = overlapDiscovery.discoverInstalls()
+        #expect(overlapInstalls.count == 2)
+        #expect(overlapInstalls.allSatisfy { $0.isManual })
+
+        // validateGameDirectory accepts root, *_Data, nested VideoAssets, parent folder, and Wine bottle.
+        #expect(WineGameDiscovery.validateGameDirectory(manualCN)?.region == .cn)
+        #expect(WineGameDiscovery.validateGameDirectory(manualCN.appendingPathComponent("YuanShen_Data"))?.region == .cn)
+        #expect(
+            WineGameDiscovery.validateGameDirectory(
+                manualGlobal.appendingPathComponent("GenshinImpact_Data/StreamingAssets/VideoAssets/StandaloneWindows64")
+            )?.region == .global
+        )
+        #expect(WineGameDiscovery.validateGameDirectory(invalidFolder) == nil)
+
+        // Parent folder containing both CN_Game and OS_Game resolves both installs.
+        let parentInstalls = WineGameDiscovery.validateGameDirectories(
+            in: root.appendingPathComponent("Custom", isDirectory: true)
+        )
+        #expect(parentInstalls.count == 2)
+        #expect(Set(parentInstalls.map(\.region)) == [.cn, .global])
+
+        // Parent Wine bottle with drive_c/Program Files/Genshin Impact/Genshin Impact game resolves cleanly.
+        let wineBottle = root.appendingPathComponent("Bottles/GenshinBottle", isDirectory: true)
+        let driveCGame = wineBottle.appendingPathComponent(
+            "drive_c/Program Files/Genshin Impact/Genshin Impact game/GenshinImpact_Data",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: driveCGame, withIntermediateDirectories: true)
+        let bottleInstall = try #require(WineGameDiscovery.validateGameDirectory(wineBottle))
+        #expect(bottleInstall.region == .global)
+        #expect(bottleInstall.winePrefix == CharlotteFileOps.canonicalURL(for: wineBottle))
+    }
+
     private func createHoYoLauncherTestDB(
         at url: URL,
         rows: [(instanceID: String, region: String, biz: String, gameDir: String, order: Int)]

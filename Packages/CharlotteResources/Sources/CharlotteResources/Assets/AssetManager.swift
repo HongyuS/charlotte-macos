@@ -79,6 +79,11 @@ public struct CardsManifest: Sendable, Equatable, Codable {
     public func requiresCardAssets(forStems stems: [String]) -> Bool {
         !matchingCardStems(forStems: stems).isEmpty
     }
+
+    /// Number of cutscenes covered by this manifest (e.g. `8`).
+    public var supportedCutsceneCount: Int {
+        supportedStems.count
+    }
 }
 
 /// Runtime asset pack categories managed under `~/Library/Application Support/Charlotte/` and
@@ -107,9 +112,48 @@ public struct AssetDiskUsageSummary: Sendable, Equatable {
 /// Current installation and integrity status of on-demand `cards/data/`.
 public enum CardAssetsStatus: Sendable, Equatable {
     case notInstalled
-    case installed(commit: String, fileCount: Int, diskBytes: Int64)
-    case needsUpdate(installedCommit: String, expectedCommit: String)
+    case installed(commit: String, cutsceneCount: Int, fileCount: Int, diskBytes: Int64)
+    case needsUpdate(
+        installedCommit: String,
+        expectedCommit: String,
+        cutsceneCount: Int,
+        fileCount: Int,
+        diskBytes: Int64
+    )
     case corrupted(missingFiles: [String], mismatchedFiles: [String])
+
+    /// Number of supported cutscenes when installed or when an update is available.
+    public var cutsceneCount: Int? {
+        switch self {
+        case .installed(_, let cutsceneCount, _, _),
+             .needsUpdate(_, _, let cutsceneCount, _, _):
+            return cutsceneCount
+        case .notInstalled, .corrupted:
+            return nil
+        }
+    }
+
+    /// Number of asset files tracked by the manifest when installed or when an update is available.
+    public var fileCount: Int? {
+        switch self {
+        case .installed(_, _, let fileCount, _),
+             .needsUpdate(_, _, _, let fileCount, _):
+            return fileCount
+        case .notInstalled, .corrupted:
+            return nil
+        }
+    }
+
+    /// Total bytes occupied on disk when installed or when an update is available.
+    public var diskUsageBytes: Int64? {
+        switch self {
+        case .installed(_, _, _, let diskBytes),
+             .needsUpdate(_, _, _, _, let diskBytes):
+            return diskBytes
+        case .notInstalled, .corrupted:
+            return nil
+        }
+    }
 }
 
 /// Progress states emitted during an on-demand asset transfer.
@@ -389,6 +433,16 @@ public actor AssetManager {
 
     // MARK: - Pre-Flight Checks & Verification
 
+    /// Number of supported cutscenes declared in the bundled `cards-manifest.json` (`0` if unreadable).
+    public static var manifestSupportedCutsceneCount: Int {
+        (try? CardsManifest.loadBundled().supportedStems.count) ?? 0
+    }
+
+    /// Number of supported cutscenes declared in this manager's manifest.
+    public nonisolated var manifestSupportedCutsceneCount: Int {
+        manifest.supportedStems.count
+    }
+
     /// Returns `true` if any of the given cutscene stems require `cards/data/` assets.
     public nonisolated func requiresCardAssets(forStems stems: [String]) -> Bool {
         manifest.requiresCardAssets(forStems: stems)
@@ -417,9 +471,13 @@ public actor AssetManager {
         }
 
         if let marker = installedMarker, marker.upstreamCommit != manifest.upstreamCommit {
+            let bytes = CharlotteFileOps.diskUsageBytes(at: destDir)
             return .needsUpdate(
                 installedCommit: marker.upstreamCommit,
-                expectedCommit: manifest.upstreamCommit
+                expectedCommit: manifest.upstreamCommit,
+                cutsceneCount: manifest.supportedStems.count,
+                fileCount: manifest.files.count,
+                diskBytes: bytes
             )
         }
 
@@ -445,7 +503,12 @@ public actor AssetManager {
 
         let commit = installedMarker?.upstreamCommit ?? manifest.upstreamCommit
         let bytes = CharlotteFileOps.diskUsageBytes(at: destDir)
-        return .installed(commit: commit, fileCount: manifest.files.count, diskBytes: bytes)
+        return .installed(
+            commit: commit,
+            cutsceneCount: manifest.supportedStems.count,
+            fileCount: manifest.files.count,
+            diskBytes: bytes
+        )
     }
 
     // MARK: - Download, Extract, Verify, Atomic Swap
@@ -492,7 +555,18 @@ public actor AssetManager {
         }
 
         try Task.checkCancellation()
-        return try installCardAssetsFromLocalArchive(archiveFile, progress: progress)
+        let status = try installCardAssetsFromLocalArchive(archiveFile, progress: progress)
+        // Remove the temporary downloaded archive & resume state once atomic install succeeds.
+        try? fm.removeItem(at: downloadedArchiveURL)
+        if archiveFile != downloadedArchiveURL {
+            let canonicalCache = CharlotteFileOps.canonicalURL(for: paths.downloadsCacheDirectory).path
+            let canonicalArchive = CharlotteFileOps.canonicalURL(for: archiveFile).path
+            if canonicalArchive.hasPrefix(canonicalCache + "/") {
+                try? fm.removeItem(at: archiveFile)
+            }
+        }
+        try? fm.removeItem(at: resumeDataURL)
+        return status
     }
 
     /// Streams `AssetTransferState` updates while running `installCardAssets`.
@@ -775,6 +849,7 @@ public actor AssetManager {
             let diskBytes = CharlotteFileOps.diskUsageBytes(at: destination)
             let status = CardAssetsStatus.installed(
                 commit: manifest.upstreamCommit,
+                cutsceneCount: manifest.supportedStems.count,
                 fileCount: manifest.files.count,
                 diskBytes: diskBytes
             )

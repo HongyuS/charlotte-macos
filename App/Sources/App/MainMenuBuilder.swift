@@ -8,11 +8,13 @@ import Foundation
 /// (`Charlotte`, `File`, `Edit`, `Queue`, `View`, `Window`, `Help`).
 ///
 /// AppKit renders menu bar titles from `submenu.title`, so live locale updates apply to both
-/// `topLevelItem.title` and `topLevelItem.submenu?.title`.
+/// `topLevelItem.title` and `topLevelItem.submenu?.title`. App-global items target `AppDelegate`
+/// directly so they stay enabled regardless of which window is key.
 @MainActor
 public final class MainMenuBuilder {
     public let localization: LocalizationStore
     public let mainMenu: NSMenu
+    private weak var appDelegate: AppDelegate?
 
     // Top-level menu items & submenus retained for live 8-locale relocalization.
     private let appItem = NSMenuItem()
@@ -23,16 +25,17 @@ public final class MainMenuBuilder {
     private let windowItem = NSMenuItem()
     private let helpItem = NSMenuItem()
 
-    // Localized leaf items updated in-place on locale change.
-    private let aboutItem = NSMenuItem(title: "", action: #selector(MainWindowController.openAboutPanel(_:)), keyEquivalent: "")
-    private let checkUpdatesItem = NSMenuItem(title: "", action: #selector(MainWindowController.checkForUpdates(_:)), keyEquivalent: "")
-    private let releaseHistoryItem = NSMenuItem(title: "", action: #selector(MainWindowController.openReleaseHistory(_:)), keyEquivalent: "")
-    private let settingsItem = NSMenuItem(title: "", action: #selector(MainWindowController.openSettings(_:)), keyEquivalent: ",")
+    // 1. Application menu items
+    private let aboutItem = NSMenuItem(title: "", action: #selector(AppDelegate.showAbout(_:)), keyEquivalent: "")
+    private let checkUpdatesItem = NSMenuItem(title: "", action: #selector(AppDelegate.checkForUpdates(_:)), keyEquivalent: "")
+    private let releaseHistoryItem = NSMenuItem(title: "", action: #selector(AppDelegate.showReleaseHistory(_:)), keyEquivalent: "")
+    private let settingsItem = NSMenuItem(title: "", action: #selector(AppDelegate.openSettings(_:)), keyEquivalent: ",")
     private let hideItem = NSMenuItem(title: "", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
     private let hideOthersItem = NSMenuItem(title: "", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
     private let showAllItem = NSMenuItem(title: "", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
     private let quitItem = NSMenuItem(title: "", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
+    // 2. File menu items
     private let openFolderItem = NSMenuItem(title: "", action: #selector(MainWindowController.openFolder(_:)), keyEquivalent: "o")
     private let loadFromGameItem = NSMenuItem(title: "", action: #selector(MainWindowController.loadFromGame(_:)), keyEquivalent: "l")
     private let addFilesItem = NSMenuItem(title: "", action: #selector(MainWindowController.addFiles(_:)), keyEquivalent: "O")
@@ -40,6 +43,17 @@ public final class MainMenuBuilder {
     private let showRecoveredKeysItem = NSMenuItem(title: "", action: #selector(MainWindowController.showRecoveredKeys(_:)), keyEquivalent: "")
     private let closeWindowItem = NSMenuItem(title: "", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
 
+    // 3. Edit menu items
+    private let undoItem = NSMenuItem(title: "", action: Selector(("undo:")), keyEquivalent: "z")
+    private let redoItem = NSMenuItem(title: "", action: Selector(("redo:")), keyEquivalent: "Z")
+    private let cutItem = NSMenuItem(title: "", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    private let copyItem = NSMenuItem(title: "", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    private let pasteItem = NSMenuItem(title: "", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    private let deleteItem = NSMenuItem(title: "", action: #selector(NSText.delete(_:)), keyEquivalent: "")
+    private let selectAllItem = NSMenuItem(title: "", action: #selector(NSResponder.selectAll(_:)), keyEquivalent: "a")
+    private let findItem = NSMenuItem(title: "", action: #selector(MainWindowController.focusQueueSearch(_:)), keyEquivalent: "f")
+
+    // 4. Queue menu items
     private let startRunItem = NSMenuItem(title: "", action: #selector(MainWindowController.startPrimaryRun(_:)), keyEquivalent: "\r")
     private let startAllItem = NSMenuItem(title: "", action: #selector(MainWindowController.startAllItems(_:)), keyEquivalent: "\r")
     private let skipFileItem = NSMenuItem(title: "", action: #selector(MainWindowController.skipCurrentFile(_:)), keyEquivalent: "s")
@@ -53,15 +67,29 @@ public final class MainMenuBuilder {
     private let uncheckAllItem = NSMenuItem(title: "", action: #selector(MainWindowController.uncheckAllItems(_:)), keyEquivalent: "")
     private let removeQueueItem = NSMenuItem(title: "", action: #selector(MainWindowController.removeSelectedItems(_:)), keyEquivalent: "\u{8}")
 
+    // 5. View menu items
     private let toggleInspectorItem = NSMenuItem(title: "", action: #selector(MainWindowController.toggleInspectorPane(_:)), keyEquivalent: "i")
     private let toggleLogItem = NSMenuItem(title: "", action: #selector(MainWindowController.toggleLogDrawer(_:)), keyEquivalent: "l")
+    private let filterAllItem = NSMenuItem(title: "", action: #selector(MainWindowController.filterScopeAll(_:)), keyEquivalent: "")
+    private let filterMissingKeysItem = NSMenuItem(title: "", action: #selector(MainWindowController.filterScopeMissingKeys(_:)), keyEquivalent: "")
+    private let filterNotEncodedItem = NSMenuItem(title: "", action: #selector(MainWindowController.filterScopeNotEncoded(_:)), keyEquivalent: "")
+    private let filterErrorsItem = NSMenuItem(title: "", action: #selector(MainWindowController.filterScopeErrors(_:)), keyEquivalent: "")
+    private let customizeToolbarItem = NSMenuItem(title: "", action: #selector(NSWindow.runToolbarCustomizationPalette(_:)), keyEquivalent: "")
+    private let fullScreenItem = NSMenuItem(title: "", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
 
+    // 6. Window menu items
+    private let minimizeItem = NSMenuItem(title: "", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+    private let zoomItem = NSMenuItem(title: "", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+    private let bringAllToFrontItem = NSMenuItem(title: "", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+
+    // 7. Help menu items
+    private let githubItem = NSMenuItem(title: "", action: #selector(AppDelegate.openGitHubRepository(_:)), keyEquivalent: "")
     private let reportIssueItem = NSMenuItem(title: "", action: #selector(AppDelegate.openIssueTracker(_:)), keyEquivalent: "")
     private let licenseItem = NSMenuItem(title: "", action: #selector(AppDelegate.openLicensePage(_:)), keyEquivalent: "")
-    private let githubItem = NSMenuItem(title: "", action: #selector(AppDelegate.openGitHubRepository(_:)), keyEquivalent: "")
 
-    public init(localization: LocalizationStore) {
+    public init(localization: LocalizationStore, appDelegate: AppDelegate? = nil) {
         self.localization = localization
+        self.appDelegate = appDelegate
         self.mainMenu = NSMenu(title: "MainMenu")
         buildMenus()
         reapplyLocalization()
@@ -80,7 +108,12 @@ public final class MainMenuBuilder {
     private func buildMenus() {
         // 1. Charlotte (Application Menu)
         let appMenu = NSMenu(title: "Charlotte")
+        aboutItem.target = appDelegate
+        checkUpdatesItem.target = appDelegate
+        releaseHistoryItem.target = appDelegate
+        settingsItem.target = appDelegate
         hideOthersItem.keyEquivalentModifierMask = [.command, .option]
+
         appMenu.addItem(aboutItem)
         appMenu.addItem(checkUpdatesItem)
         appMenu.addItem(releaseHistoryItem)
@@ -101,6 +134,7 @@ public final class MainMenuBuilder {
         openOutputItem.keyEquivalentModifierMask = [.command, .option]
         loadFromGameItem.image = NSImage(systemSymbolName: "gamecontroller", accessibilityDescription: nil)
         loadFromGameItem.preferredImageVisibility = .visible
+
         fileMenu.addItem(openFolderItem)
         fileMenu.addItem(loadFromGameItem)
         fileMenu.addItem(addFilesItem)
@@ -114,18 +148,18 @@ public final class MainMenuBuilder {
 
         // 3. Edit Menu
         let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-        let redo = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
-        redo.keyEquivalentModifierMask = [.command, .shift]
-        editMenu.addItem(redo)
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+
+        editMenu.addItem(undoItem)
+        editMenu.addItem(redoItem)
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Delete", action: #selector(NSText.delete(_:)), keyEquivalent: "")
-        editMenu.addItem(withTitle: "Select All", action: #selector(NSResponder.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(cutItem)
+        editMenu.addItem(copyItem)
+        editMenu.addItem(pasteItem)
+        editMenu.addItem(deleteItem)
+        editMenu.addItem(selectAllItem)
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "Find…", action: #selector(MainWindowController.focusQueueSearch(_:)), keyEquivalent: "f")
+        editMenu.addItem(findItem)
         editItem.submenu = editMenu
         mainMenu.addItem(editItem)
 
@@ -165,32 +199,36 @@ public final class MainMenuBuilder {
         let viewMenu = NSMenu(title: "View")
         toggleInspectorItem.keyEquivalentModifierMask = [.command, .option]
         toggleLogItem.keyEquivalentModifierMask = [.command, .option]
+        fullScreenItem.keyEquivalentModifierMask = [.control, .command]
+
         viewMenu.addItem(toggleInspectorItem)
         viewMenu.addItem(toggleLogItem)
         viewMenu.addItem(.separator())
-        viewMenu.addItem(withTitle: "Filter: All", action: #selector(MainWindowController.filterScopeAll(_:)), keyEquivalent: "")
-        viewMenu.addItem(withTitle: "Filter: Missing Keys", action: #selector(MainWindowController.filterScopeMissingKeys(_:)), keyEquivalent: "")
-        viewMenu.addItem(withTitle: "Filter: Not Encoded", action: #selector(MainWindowController.filterScopeNotEncoded(_:)), keyEquivalent: "")
-        viewMenu.addItem(withTitle: "Filter: Errors", action: #selector(MainWindowController.filterScopeErrors(_:)), keyEquivalent: "")
+        viewMenu.addItem(filterAllItem)
+        viewMenu.addItem(filterMissingKeysItem)
+        viewMenu.addItem(filterNotEncodedItem)
+        viewMenu.addItem(filterErrorsItem)
         viewMenu.addItem(.separator())
-        viewMenu.addItem(withTitle: "Customize Toolbar…", action: #selector(NSWindow.runToolbarCustomizationPalette(_:)), keyEquivalent: "")
-        let fsItem = NSMenuItem(title: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
-        fsItem.keyEquivalentModifierMask = [.control, .command]
-        viewMenu.addItem(fsItem)
+        viewMenu.addItem(customizeToolbarItem)
+        viewMenu.addItem(fullScreenItem)
         viewItem.submenu = viewMenu
         mainMenu.addItem(viewItem)
 
         // 6. Window Menu
         let windowMenu = NSMenu(title: "Window")
-        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(minimizeItem)
+        windowMenu.addItem(zoomItem)
         windowMenu.addItem(.separator())
-        windowMenu.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        windowMenu.addItem(bringAllToFrontItem)
         windowItem.submenu = windowMenu
         mainMenu.addItem(windowItem)
 
         // 7. Help Menu
         let helpMenu = NSMenu(title: "Help")
+        githubItem.target = appDelegate
+        reportIssueItem.target = appDelegate
+        licenseItem.target = appDelegate
+
         helpMenu.addItem(githubItem)
         helpMenu.addItem(reportIssueItem)
         helpMenu.addItem(.separator())
@@ -215,15 +253,17 @@ public final class MainMenuBuilder {
         setTopLevelTitle(windowItem, titles.window)
         setTopLevelTitle(helpItem, titles.help)
 
+        // 1. Application Menu
         aboutItem.title = loc.gui("ABOUT_CHARLOTTE")
         checkUpdatesItem.title = loc.gui("CHECK_FOR_UPDATES")
         releaseHistoryItem.title = loc.gui("RELEASE_HISTORY_MENU")
         settingsItem.title = "\(loc.gui("SETTINGS_TITLE"))…"
-        hideItem.title = "Hide Charlotte"
-        hideOthersItem.title = "Hide Others"
-        showAllItem.title = "Show All"
-        quitItem.title = "\(loc.gui("EXIT")) Charlotte"
+        hideItem.title = loc.gui("MAC_MENU_HIDE_APP")
+        hideOthersItem.title = loc.gui("MAC_MENU_HIDE_OTHERS")
+        showAllItem.title = loc.gui("MAC_MENU_SHOW_ALL")
+        quitItem.title = loc.gui("MAC_MENU_QUIT_APP")
 
+        // 2. File Menu
         openFolderItem.title = "\(loc.gui("OPEN_FOLDER"))…"
         loadFromGameItem.title = loc.gui("LOAD_FROM_GAME")
         addFilesItem.title = "\(loc.gui("ADD_FILES"))…"
@@ -231,25 +271,49 @@ public final class MainMenuBuilder {
         showRecoveredKeysItem.title = loc.gui("SHOW_RECOVERED_KEYS")
         closeWindowItem.title = loc.gui("CLOSE")
 
+        // 3. Edit Menu
+        undoItem.title = loc.gui("MAC_MENU_UNDO")
+        redoItem.title = loc.gui("MAC_MENU_REDO")
+        cutItem.title = loc.gui("MAC_MENU_CUT")
+        copyItem.title = loc.gui("MAC_MENU_COPY")
+        pasteItem.title = loc.gui("MAC_MENU_PASTE")
+        deleteItem.title = loc.gui("MAC_MENU_DELETE")
+        selectAllItem.title = loc.gui("MAC_MENU_SELECT_ALL")
+        findItem.title = loc.gui("MAC_MENU_FIND")
+
+        // 4. Queue Menu
         startRunItem.title = loc.gui("START")
-        startAllItem.title = "\(loc.gui("START")) (All)"
+        startAllItem.title = loc.gui("MAC_MENU_START_ALL")
         skipFileItem.title = loc.gui("SKIP_FILE")
         cancelRunItem.title = loc.gui("CANCEL")
         recoverKeyItem.title = loc.gui("RECOVER_KEY")
         setKeyItem.title = loc.gui("SET_KEY_MANUALLY")
         copyKeyItem.title = loc.gui("COPY_VIDEO_KEY")
         retryFailedItem.title = loc.gui("RETRY_FAILED")
-        reencodeNotEncodedItem.title = "Re-encode \(loc.gui("STATUS_NOT_ENCODED")) (Overwrite)"
-        checkAllItem.title = "Check All Visible"
+        reencodeNotEncodedItem.title = loc.gui("MAC_MENU_REENCODE_NOT_ENCODED")
+        checkAllItem.title = loc.gui("MAC_MENU_CHECK_ALL_VISIBLE")
         uncheckAllItem.title = loc.gui("UNCHECK_ALL")
         removeQueueItem.title = loc.gui("REMOVE_FROM_QUEUE")
 
-        toggleInspectorItem.title = "Toggle Inspector"
+        // 5. View Menu
+        toggleInspectorItem.title = loc.gui("MAC_MENU_TOGGLE_INSPECTOR")
         toggleLogItem.title = loc.gui("LOG")
+        filterAllItem.title = loc.gui("MAC_MENU_FILTER_ALL")
+        filterMissingKeysItem.title = loc.gui("MAC_MENU_FILTER_MISSING_KEYS")
+        filterNotEncodedItem.title = loc.gui("MAC_MENU_FILTER_NOT_ENCODED")
+        filterErrorsItem.title = loc.gui("MAC_MENU_FILTER_ERRORS")
+        customizeToolbarItem.title = loc.gui("MAC_MENU_CUSTOMIZE_TOOLBAR")
+        fullScreenItem.title = loc.gui("MAC_MENU_ENTER_FULL_SCREEN")
 
+        // 6. Window Menu
+        minimizeItem.title = loc.gui("MAC_MENU_MINIMIZE")
+        zoomItem.title = loc.gui("MAC_MENU_ZOOM")
+        bringAllToFrontItem.title = loc.gui("MAC_MENU_BRING_ALL_TO_FRONT")
+
+        // 7. Help Menu
         githubItem.title = loc.gui("VIEW_ON_GITHUB")
         reportIssueItem.title = loc.gui("REPORT_ISSUE")
-        licenseItem.title = "\(loc.gui("LICENSE")) (GPL-3.0)"
+        licenseItem.title = loc.gui("MAC_MENU_LICENSE_GPL3")
     }
 
     private func setTopLevelTitle(_ item: NSMenuItem, _ title: String) {

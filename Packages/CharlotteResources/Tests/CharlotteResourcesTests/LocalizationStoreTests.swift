@@ -29,10 +29,16 @@ struct LocalizationStoreTests {
                 }
 
                 // 2. macOS overrides completeness (keys + placeholders + non-empty)
+                // Every key in macos-overrides/en-US.json must exist across all 8 locales with matching
+                // placeholders. Keys must either override an upstream base key or use the `MAC_` prefix
+                // for macOS-specific UI strings.
                 #expect(Set(overrides.keys) == Set(englishOverrides.keys), "Override key mismatch in \(domain)/\(locale.rawValue)")
                 for (key, value) in overrides {
-                    #expect(englishBase[key] != nil, "Unknown override key \(domain)/\(locale.rawValue)/\(key)")
-                    #expect(!value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    #expect(
+                        englishBase[key] != nil || key.hasPrefix("MAC_"),
+                        "Unknown override key (must match upstream base key or start with MAC_): \(domain)/\(locale.rawValue)/\(key)"
+                    )
+                    #expect(!value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Empty override value for \(domain)/\(locale.rawValue)/\(key)")
                     #expect(
                         LocalizationStore.placeholderNames(in: value)
                             == LocalizationStore.placeholderNames(in: englishOverrides[key]!),
@@ -55,6 +61,17 @@ struct LocalizationStoreTests {
         store.setLocale(.zhCN)
         #expect(store.gui("STATUS_NOT_ENCODED") == "未编码")
         #expect(store.gui("SETTINGS_TIP") == "设置 (⌘,)")
+        #expect(store.gui("MAC_SETTINGS_TAB_GENERAL") == "常规")
+        #expect(store.gui("MAC_SETTINGS_TAB_GAME_ASSETS") == "游戏与资源")
+        #expect(store.gui("MAC_SETTINGS_TAB_OUTPUT_MKV") == "输出 & MKV")
+        #expect(store.gui("MAC_SETTINGS_TAB_VIDEO_ENCODING") == "视频与编码")
+        #expect(store.gui("MAC_MENU_QUIT_APP") == "退出 Charlotte")
+
+        store.setLocale(.jaJP)
+        #expect(store.gui("MAC_MENU_QUIT_APP") == "Charlotte を終了")
+
+        store.setLocale(.koKR)
+        #expect(store.gui("MAC_MENU_QUIT_APP") == "Charlotte 종료")
 
         let forbiddenWindowsSubstrings = [
             "Ctrl+",

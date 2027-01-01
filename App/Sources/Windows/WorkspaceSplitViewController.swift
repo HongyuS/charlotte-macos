@@ -68,6 +68,7 @@ public final class WorkspaceSplitViewController: NSSplitViewController {
         }
         if !targetCollapsed {
             store.markLogRead()
+            logViewController.scrollToBottom()
         }
     }
 

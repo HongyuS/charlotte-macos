@@ -4,14 +4,15 @@ import AppKit
 import CharlotteResources
 import Foundation
 
-/// Bottom Output/Run bar mounted via `NSSplitViewItem.bottomAlignedAccessoryViewControllers`
-/// with macOS 27 `preferredScrollEdgeEffectStyle = .softStyle`.
+/// Fixed-height docked bottom Output/Run bar pinned below `WorkspaceSplitViewController`
+/// inside `WorkspaceContainerViewController` so it never overlaps the Queue table or Log drawer.
 ///
-/// Shares a single unified `settings.outputDirectory` with Settings -> Output & MKV.
+/// Serves as the single canonical output destination picker sharing `settings.outputDirectory`.
 @MainActor
-public final class OutputRunBarAccessoryController: NSSplitViewItemAccessoryViewController, NSTextFieldDelegate {
+public final class OutputRunBarAccessoryController: NSViewController, NSTextFieldDelegate {
     public let store: MainStore
 
+    private let folderIcon = NSImageView()
     private let outputLabel = NSTextField(labelWithString: "")
     private let outputField = NSTextField()
     private let browseButton = NSButton(title: "", target: nil, action: nil)
@@ -23,7 +24,6 @@ public final class OutputRunBarAccessoryController: NSSplitViewItemAccessoryView
     public init(store: MainStore) {
         self.store = store
         super.init(nibName: nil, bundle: nil)
-        self.preferredScrollEdgeEffectStyle = .soft
     }
 
     @available(*, unavailable)
@@ -32,23 +32,38 @@ public final class OutputRunBarAccessoryController: NSSplitViewItemAccessoryView
     }
 
     public override func loadView() {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 720, height: 52))
+        let container = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 720, height: 52))
         container.translatesAutoresizingMaskIntoConstraints = false
+        container.material = .headerView
+        container.blendingMode = .withinWindow
+        container.state = .followsWindowActiveState
         view = container
 
         let separator = NSBox()
         separator.boxType = .separator
         separator.translatesAutoresizingMaskIntoConstraints = false
 
+        folderIcon.translatesAutoresizingMaskIntoConstraints = false
+        folderIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        folderIcon.contentTintColor = .secondaryLabelColor
+        folderIcon.setContentHuggingPriority(.required, for: .horizontal)
+        folderIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
+
         outputLabel.translatesAutoresizingMaskIntoConstraints = false
         outputLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
         outputLabel.textColor = .secondaryLabelColor
         outputLabel.setContentHuggingPriority(.required, for: .horizontal)
+        outputLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         outputField.translatesAutoresizingMaskIntoConstraints = false
         outputField.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        outputField.usesSingleLineMode = true
         outputField.lineBreakMode = .byTruncatingMiddle
+        outputField.cell?.wraps = false
+        outputField.cell?.isScrollable = true
         outputField.isAutomaticTextCompletionEnabled = false
+        outputField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        outputField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         outputField.delegate = self
 
         browseButton.translatesAutoresizingMaskIntoConstraints = false
@@ -56,6 +71,7 @@ public final class OutputRunBarAccessoryController: NSSplitViewItemAccessoryView
         browseButton.target = self
         browseButton.action = #selector(browseOutputFolder(_:))
         browseButton.setContentHuggingPriority(.required, for: .horizontal)
+        browseButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         skipButton.translatesAutoresizingMaskIntoConstraints = false
         skipButton.bezelStyle = .push
@@ -63,6 +79,7 @@ public final class OutputRunBarAccessoryController: NSSplitViewItemAccessoryView
         skipButton.action = #selector(skipCurrentFile(_:))
         skipButton.isHidden = true
         skipButton.setContentHuggingPriority(.required, for: .horizontal)
+        skipButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         primaryButton.translatesAutoresizingMaskIntoConstraints = false
         primaryButton.bezelStyle = .push
@@ -72,12 +89,14 @@ public final class OutputRunBarAccessoryController: NSSplitViewItemAccessoryView
         primaryButton.target = self
         primaryButton.action = #selector(primaryActionPressed(_:))
         primaryButton.setContentHuggingPriority(.required, for: .horizontal)
+        primaryButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let stack = NSStackView(views: [outputLabel, outputField, browseButton, skipButton, primaryButton])
+        let stack = NSStackView(views: [folderIcon, outputLabel, outputField, browseButton, skipButton, primaryButton])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 8
+        stack.setCustomSpacing(5, after: folderIcon)
 
         container.addSubview(separator)
         container.addSubview(stack)
@@ -91,7 +110,7 @@ public final class OutputRunBarAccessoryController: NSSplitViewItemAccessoryView
             stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
             stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
             stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            outputField.widthAnchor.constraint(greaterThanOrEqualToConstant: 180),
+            outputField.widthAnchor.constraint(greaterThanOrEqualToConstant: 160),
         ])
 
         bindStore()
@@ -118,7 +137,10 @@ public final class OutputRunBarAccessoryController: NSSplitViewItemAccessoryView
 
     public func reapplyLocalization() {
         let loc = store.localization
-        outputLabel.stringValue = "\(loc.gui("OUTPUT")):"
+        let outputTitle = loc.gui("OUTPUT")
+        folderIcon.image = NSImage(systemSymbolName: "folder", accessibilityDescription: outputTitle)
+        outputLabel.stringValue = "\(outputTitle):"
+        outputField.setAccessibilityLabel(outputTitle)
         browseButton.title = loc.gui("BROWSE")
         browseButton.toolTip = loc.gui("CHOOSE_OUTPUT_TIP")
         skipButton.title = loc.gui("SKIP_FILE")
@@ -140,6 +162,7 @@ public final class OutputRunBarAccessoryController: NSSplitViewItemAccessoryView
         if outputField.currentEditor() == nil {
             outputField.stringValue = store.settings.outputDirectory
         }
+        outputField.toolTip = store.resolvedOutputDirectoryURL.path
         let idle = !store.isBusy
         outputField.isEnabled = idle
         browseButton.isEnabled = idle
@@ -197,6 +220,7 @@ public final class OutputRunBarAccessoryController: NSSplitViewItemAccessoryView
     // MARK: - Actions
 
     @objc private func browseOutputFolder(_ sender: Any?) {
+        guard !store.isBusy else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -209,7 +233,8 @@ public final class OutputRunBarAccessoryController: NSSplitViewItemAccessoryView
             panel.beginSheetModal(for: window) { [weak self] response in
                 guard response == .OK, let url = panel.url else { return }
                 Task { @MainActor [weak self] in
-                    self?.store.setOutputDirectory(url.path)
+                    guard let self, !self.store.isBusy else { return }
+                    self.store.setOutputDirectory(url.path)
                 }
             }
         } else if panel.runModal() == .OK, let url = panel.url {

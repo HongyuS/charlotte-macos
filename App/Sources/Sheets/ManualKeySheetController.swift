@@ -210,8 +210,8 @@ public final class ManualKeySheetController: NSWindowController, NSTextFieldDele
             : !videoKeyField.stringValue.isEmpty
         if anyTyped && key == nil {
             validationLabel.stringValue = item.streamCipher
-                ? "Audio key must be a 56-bit ASCII decimal integer and AES key must be 32 ASCII hex characters."
-                : "Video key must be an unsigned ASCII decimal integer."
+                ? localization.gui("MAC_KEY_INVALID_STREAM")
+                : localization.gui("MAC_KEY_INVALID_LEGACY")
         } else {
             validationLabel.stringValue = ""
         }

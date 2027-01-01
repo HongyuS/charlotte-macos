@@ -41,6 +41,7 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
     private var pendingProbeIDs = Set<UUID>()
     private var probeFlushTask: Task<Void, Never>?
     private var isSyncingSelection = false
+    private var lastTableContainerWidth: CGFloat = 0
     private var observerIDs: [UUID] = []
 
     private var checkColumnIndex = 0
@@ -74,6 +75,15 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
         reloadFullTablePreservingSelection()
     }
 
+    public override func viewDidLayout() {
+        super.viewDidLayout()
+        let containerWidth = scrollView.contentView.bounds.width
+        if containerWidth > 0, abs(containerWidth - lastTableContainerWidth) > 0.5 {
+            lastTableContainerWidth = containerWidth
+            tableView.sizeToFit()
+        }
+    }
+
     public func cleanupObservers() {
         probeFlushTask?.cancel()
         probeFlushTask = nil
@@ -96,7 +106,7 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
         tableView.style = .fullWidth
         tableView.usesAutomaticRowHeights = false
         tableView.rowHeight = 36
-        tableView.intercellSpacing = NSSize(width: 8, height: 0)
+        tableView.intercellSpacing = NSSize(width: 6, height: 0)
         tableView.allowsMultipleSelection = true
         tableView.allowsEmptySelection = true
         tableView.allowsColumnReordering = false
@@ -116,15 +126,17 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
             self?.removeSelectedRows()
         }
 
+        // Total minWidths (570pt) + 8 * 6pt intercellSpacing (48pt) = 618pt <= 640pt workspace minThickness,
+        // so Progress % never clips off the right edge when the Inspector is open (even with non-overlay scrollers).
         let columns: [(NSUserInterfaceItemIdentifier, CGFloat, CGFloat, CGFloat?, Bool, QueueSortKey?)] = [
-            (ColumnID.check, 32, 32, 32, false, nil),
-            (ColumnID.name, 260, 180, nil, true, .name),
-            (ColumnID.size, 84, 64, 120, false, .size),
-            (ColumnID.version, 72, 56, 100, false, .version),
-            (ColumnID.key, 108, 84, 150, false, .key),
-            (ColumnID.subtitles, 84, 64, 110, false, .subtitles),
-            (ColumnID.status, 136, 96, 180, false, .status),
-            (ColumnID.progress, 156, 130, 220, false, .progress),
+            (ColumnID.check, 28, 28, 28, false, nil),
+            (ColumnID.name, 230, 114, nil, true, .name),
+            (ColumnID.size, 70, 62, 88, true, .size),
+            (ColumnID.version, 56, 48, 68, true, .version),
+            (ColumnID.key, 92, 72, 126, true, .key),
+            (ColumnID.subtitles, 60, 50, 76, true, .subtitles),
+            (ColumnID.status, 114, 86, 156, true, .status),
+            (ColumnID.progress, 140, 110, 190, true, .progress),
         ]
 
         for (colID, width, minW, maxW, flexible, sortKey) in columns {
@@ -389,7 +401,7 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
         case ColumnID.name:
             let cell = (tableView.makeView(withIdentifier: NameCellView.identifier, owner: self) as? NameCellView)
                 ?? NameCellView()
-            cell.configure(item: item)
+            cell.configure(item: item, localization: store.localization)
             return cell
 
         case ColumnID.size:
@@ -483,7 +495,7 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
         // Batch check / uncheck (independent of selection)
         let anyUnchecked = targets.contains { !$0.isChecked }
         let checkItem = makeActionItem(
-            title: anyUnchecked ? "Check for Batch" : "Uncheck from Batch",
+            title: anyUnchecked ? loc.gui("MAC_QUEUE_CHECK_FOR_BATCH") : loc.gui("MAC_QUEUE_UNCHECK_FROM_BATCH"),
             symbol: anyUnchecked ? "checkmark.square" : "square",
             enabled: !store.isRunningJobs
         ) { [weak self] in
@@ -519,7 +531,7 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
         let notEncodedTargets = targets.filter { $0.status == .notEncoded }
         if !notEncodedTargets.isEmpty {
             let reencodeItem = makeActionItem(
-                title: "Re-encode (Overwrite)",
+                title: loc.gui("MAC_QUEUE_REENCODE_OVERWRITE"),
                 symbol: "arrow.trianglehead.2.clockwise.rotate.90",
                 enabled: store.canRunEngine
             ) { [weak self] in
@@ -575,7 +587,7 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
         // Reveal / Open Output
         if let singleTarget, singleTarget.outputPath != nil {
             menu.addItem(makeActionItem(
-                title: "Reveal Output in Finder",
+                title: loc.gui("MAC_QUEUE_REVEAL_OUTPUT"),
                 symbol: "folder",
                 enabled: true
             ) { [weak self] in
@@ -593,7 +605,7 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
 
         if let singleTarget {
             menu.addItem(makeActionItem(
-                title: "Reveal Source in Finder",
+                title: loc.gui("MAC_QUEUE_REVEAL_SOURCE"),
                 symbol: "doc.viewfinder",
                 enabled: FileManager.default.fileExists(atPath: singleTarget.url.path)
             ) {
@@ -634,13 +646,22 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
     }
 }
 
-/// Retains a `@MainActor` closure on an `NSMenuItem`'s `representedObject`.
+/// Retains a `@MainActor` closure (and optional dynamic validator) on an `NSMenuItem`'s `representedObject`.
 @MainActor
-public final class MenuClosureTarget: NSObject {
+public final class MenuClosureTarget: NSObject, NSMenuItemValidation {
+    private let validator: (@MainActor () -> Bool)?
     private let handler: @MainActor () -> Void
 
-    public init(handler: @escaping @MainActor () -> Void) {
+    public init(
+        validator: (@MainActor () -> Bool)? = nil,
+        handler: @escaping @MainActor () -> Void
+    ) {
+        self.validator = validator
         self.handler = handler
+    }
+
+    public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        validator?() ?? true
     }
 
     @objc public func invoke() {

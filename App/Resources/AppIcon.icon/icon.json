@@ -1,0 +1,112 @@
+{
+  "fill-specializations" : [
+    {
+      "value" : {
+        "linear-gradient" : [
+          "extended-srgb:0.85490,0.36863,0.50980,1.00000",
+          "extended-srgb:0.32157,0.09412,0.20784,1.00000"
+        ],
+        "orientation" : {
+          "start" : {
+            "x" : 0.42,
+            "y" : 0.0
+          },
+          "stop" : {
+            "x" : 0.58,
+            "y" : 1.0
+          }
+        }
+      }
+    },
+    {
+      "appearance" : "dark",
+      "value" : {
+        "linear-gradient" : [
+          "extended-srgb:0.34510,0.12157,0.23922,1.00000",
+          "extended-srgb:0.10588,0.03922,0.07843,1.00000"
+        ],
+        "orientation" : {
+          "start" : {
+            "x" : 0.42,
+            "y" : 0.0
+          },
+          "stop" : {
+            "x" : 0.58,
+            "y" : 1.0
+          }
+        }
+      }
+    },
+    {
+      "appearance" : "tinted",
+      "value" : {
+        "linear-gradient" : [
+          "extended-gray:0.28000,1.00000",
+          "extended-gray:0.11000,1.00000"
+        ],
+        "orientation" : {
+          "start" : {
+            "x" : 0.5,
+            "y" : 0.0
+          },
+          "stop" : {
+            "x" : 0.5,
+            "y" : 1.0
+          }
+        }
+      }
+    }
+  ],
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "glass" : true,
+          "hidden" : false,
+          "image-name" : "monsieur-verite.png",
+          "name" : "Monsieur Verite",
+          "position" : {
+            "scale" : 0.83,
+            "translation-in-points" : [
+              6,
+              0
+            ]
+          }
+        }
+      ],
+      "lighting" : "combined",
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.48
+      },
+      "specular" : true,
+      "translucency-specializations" : [
+        {
+          "value" : {
+            "enabled" : true,
+            "value" : 0.28
+          }
+        },
+        {
+          "appearance" : "dark",
+          "value" : {
+            "enabled" : true,
+            "value" : 0.22
+          }
+        },
+        {
+          "appearance" : "tinted",
+          "value" : {
+            "enabled" : true,
+            "value" : 0.16
+          }
+        }
+      ]
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : [
+      "macOS"
+    ]
+  }
+}

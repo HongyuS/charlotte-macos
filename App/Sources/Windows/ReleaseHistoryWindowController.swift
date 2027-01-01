@@ -32,7 +32,6 @@ public enum ReleaseNotesFormatter {
     private static let linkRegex = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\(([^)\s]+)\)"#)
     private static let boldRegex = try! NSRegularExpression(pattern: #"\*\*([^*]+)\*\*"#)
     private static let codeRegex = try! NSRegularExpression(pattern: #"`([^`]+)`"#)
-    private static let semverTagRegex = try! NSRegularExpression(pattern: #"^v?(\d+(?:\.\d+){1,3})$"#)
 
     /// Returns `true` iff `urlString` parses as a valid `http://` or `https://` URL with a non-empty host.
     public static func sanitizedExternalURL(from raw: String) -> URL? {
@@ -47,16 +46,9 @@ public enum ReleaseNotesFormatter {
         return url
     }
 
-    /// Filters non-draft releases matching semver tag format and sorts newest-first.
+    /// Filters non-draft app releases matching semver tag format (excluding `deps-*`) and sorts newest-first.
     public static func filterAndSort(_ releases: [GitHubRelease]) -> [GitHubRelease] {
-        releases.filter { rel in
-            guard !rel.draft else { return false }
-            let ns = rel.tagName as NSString
-            let range = NSRange(location: 0, length: ns.length)
-            return semverTagRegex.firstMatch(in: rel.tagName, range: range) != nil
-        }.sorted { lhs, rhs in
-            CharlotteFormatters.compareVersions(lhs.tagName, rhs.tagName) == .orderedDescending
-        }
+        UpdateChecker.filterAndSortAppReleases(releases)
     }
 
     /// Formats a list of GitHub releases into an adaptive Light/Dark `NSAttributedString` for `NSTextView`.
@@ -235,19 +227,32 @@ public enum ReleaseNotesFormatter {
     }
 }
 
-/// Modeless Release History window rendering GitHub release notes in a native `NSTextView`.
+/// Modeless Release History window rendering `HongyuS/charlotte-macos` GitHub release notes
+/// in a native `NSTextView`, with live locale switching and a localized empty state.
 @MainActor
 public final class ReleaseHistoryWindowController: NSWindowController, NSTextViewDelegate {
-    private static let releasesEndpoint = URL(
-        string: "https://api.github.com/repos/The-Steambird/charlotte/releases?per_page=20"
-    )!
+    private enum DisplayState {
+        case idle
+        case loading
+        case loaded([GitHubRelease])
+        case empty
+        case failed(String)
+    }
 
+    private weak var store: MainStore?
     private let localization: LocalizationStore
     private let scrollView = NSScrollView()
     private let textView = NSTextView()
     private var fetchTask: Task<Void, Never>?
+    private var localeObserverID: UUID?
+    private var displayState: DisplayState = .idle
 
-    public init(localization: LocalizationStore) {
+    public convenience init(store: MainStore) {
+        self.init(localization: store.localization, store: store)
+    }
+
+    public init(localization: LocalizationStore, store: MainStore? = nil) {
+        self.store = store
         self.localization = localization
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 700, height: 580),
@@ -261,6 +266,12 @@ public final class ReleaseHistoryWindowController: NSWindowController, NSTextVie
         window.isReleasedWhenClosed = false
         super.init(window: window)
         buildUI(in: window)
+
+        if let store {
+            localeObserverID = store.observeLocale { [weak self] _ in
+                self?.reapplyLocalization()
+            }
+        }
     }
 
     @available(*, unavailable)
@@ -273,6 +284,20 @@ public final class ReleaseHistoryWindowController: NSWindowController, NSTextVie
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         loadReleases()
+    }
+
+    public func reapplyLocalization() {
+        window?.title = localization.gui("RELEASE_HISTORY")
+        renderCurrentState()
+    }
+
+    public func cleanupObservers() {
+        fetchTask?.cancel()
+        fetchTask = nil
+        if let localeObserverID, let store {
+            store.removeObserver(localeObserverID)
+        }
+        localeObserverID = nil
     }
 
     private func buildUI(in window: NSWindow) {
@@ -308,41 +333,62 @@ public final class ReleaseHistoryWindowController: NSWindowController, NSTextVie
 
     private func loadReleases() {
         fetchTask?.cancel()
-        setText(NSAttributedString(
-            string: localization.gui("RELEASE_HISTORY_LOADING"),
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 13),
-                .foregroundColor: NSColor.secondaryLabelColor,
-            ]
-        ))
+        displayState = .loading
+        renderCurrentState()
 
         fetchTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                var req = URLRequest(url: Self.releasesEndpoint, timeoutInterval: 15)
-                req.setValue("charlotte-macos/\(CharlotteVersion.current)", forHTTPHeaderField: "User-Agent")
-                req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-                let (data, response) = try await URLSession.shared.data(for: req)
-                guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                    throw URLError(.badServerResponse)
-                }
-                let decoded = try JSONDecoder().decode([GitHubRelease].self, from: data)
+                let decoded = try await UpdateChecker.fetchReleases()
                 let sorted = ReleaseNotesFormatter.filterAndSort(decoded)
-                self.setText(ReleaseNotesFormatter.format(releases: sorted))
+                if sorted.isEmpty {
+                    self.displayState = .empty
+                } else {
+                    self.displayState = .loaded(sorted)
+                }
+                self.renderCurrentState()
             } catch is CancellationError {
                 return
             } catch {
-                let message = self.localization.gui("RELEASE_HISTORY_FAILED", values: [
-                    "reason": error.localizedDescription,
-                ])
-                self.setText(NSAttributedString(
-                    string: message,
-                    attributes: [
-                        .font: NSFont.systemFont(ofSize: 13),
-                        .foregroundColor: CharlotteTheme.error,
-                    ]
-                ))
+                self.displayState = .failed(error.localizedDescription)
+                self.renderCurrentState()
             }
+        }
+    }
+
+    private func renderCurrentState() {
+        switch displayState {
+        case .idle:
+            break
+        case .loading:
+            setText(NSAttributedString(
+                string: localization.gui("RELEASE_HISTORY_LOADING"),
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 13),
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                ]
+            ))
+        case .empty:
+            setText(NSAttributedString(
+                string: localization.gui("MAC_RELEASES_EMPTY"),
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 13),
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                ]
+            ))
+        case .loaded(let releases):
+            setText(ReleaseNotesFormatter.format(releases: releases))
+        case .failed(let reason):
+            let message = localization.gui("RELEASE_HISTORY_FAILED", values: [
+                "reason": reason,
+            ])
+            setText(NSAttributedString(
+                string: message,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 13),
+                    .foregroundColor: CharlotteTheme.error,
+                ]
+            ))
         }
     }
 

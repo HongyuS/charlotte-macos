@@ -359,6 +359,42 @@ struct RunOptionsAndSettingsTests {
         #expect(loaded.settings.language == .enUS)
     }
 
+    @Test
+    func `Settings round-trips manualGameDirectories and decodes legacy JSON without the key`() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("settings.json")
+        let store = SettingsStore(fileURL: fileURL)
+
+        // 1. Legacy JSON lacking `manualGameDirectories` decodes cleanly with empty array.
+        let legacyJSON = """
+        {
+          "sourceDirectories": ["/tmp/usm"],
+          "outputDirectory": "/tmp/out",
+          "language": "zh-CN",
+          "encodeDefaults": "\(RunOptions.encodeDefaultsFingerprint)"
+        }
+        """
+        try Data(legacyJSON.utf8).write(to: fileURL)
+        let legacyLoaded = store.load()
+        #expect(legacyLoaded.loadError == nil)
+        #expect(legacyLoaded.settings.manualGameDirectories.isEmpty)
+        #expect(legacyLoaded.settings.language == .zhCN)
+
+        // 2. Saving and reloading preserves multiple CN + Global manual game directories.
+        var updated = legacyLoaded.settings
+        updated.manualGameDirectories = ["/tmp/Games/Genshin/CN_Game", "/tmp/Games/Genshin/OS_Game"]
+        try store.save(updated)
+
+        let roundTripped = store.load()
+        #expect(roundTripped.loadError == nil)
+        #expect(roundTripped.settings.manualGameDirectories == [
+            "/tmp/Games/Genshin/CN_Game",
+            "/tmp/Games/Genshin/OS_Game",
+        ])
+    }
+
     private func makeTempDir() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("charlotte-settings-tests-\(UUID().uuidString)", isDirectory: true)

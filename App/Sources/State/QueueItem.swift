@@ -133,6 +133,16 @@ public struct QueueItem: Identifiable, Equatable, Sendable {
 
     /// Returns whether this row matches the live toolbar search query and quick filter scope.
     public func matches(searchText: String, scope: QueueFilterScope) -> Bool {
+        matches(searchText: searchText, scope: scope, localization: nil)
+    }
+
+    /// Returns whether this row matches the live toolbar search query and quick filter scope,
+    /// matching both English keywords and localized status, stage, and key labels.
+    public func matches(
+        searchText: String,
+        scope: QueueFilterScope,
+        localization: LocalizationStore?
+    ) -> Bool {
         switch scope {
         case .all:
             break
@@ -152,13 +162,67 @@ public struct QueueItem: Identifiable, Equatable, Sendable {
         if let version, version.lowercased().contains(lower) { return true }
         if status.rawValue.lowercased().contains(lower) { return true }
         if let detail, detail.lowercased().contains(lower) { return true }
-        switch keyState {
-        case .unknown: break
-        case .present: if "ready bundled present".contains(lower) { return true }
-        case .missing: if "missing".contains(lower) { return true }
-        case .recovered: if "recovered".contains(lower) { return true }
-        }
         if status == .notEncoded && "not encoded".contains(lower) { return true }
+
+        switch keyState {
+        case .unknown:
+            break
+        case .present:
+            if "ready bundled present".contains(lower) { return true }
+            if let loc = localization,
+               loc.gui("MAC_QUEUE_KEY_READY").lowercased().contains(lower) {
+                return true
+            }
+        case .missing:
+            if "missing".contains(lower) { return true }
+            if let loc = localization,
+               loc.gui("MAC_QUEUE_KEY_MISSING").lowercased().contains(lower) {
+                return true
+            }
+        case .recovered:
+            if "recovered".contains(lower) { return true }
+            if let loc = localization,
+               loc.gui("KEY_RECOVERED").lowercased().contains(lower) {
+                return true
+            }
+        }
+
+        if let loc = localization {
+            if let statusKey = Self.statusLocalizationKey(for: status),
+               loc.gui(statusKey).lowercased().contains(lower) {
+                return true
+            }
+            if let stage,
+               let stageKey = Self.stageLocalizationKey(for: stage),
+               loc.gui(stageKey).lowercased().contains(lower) {
+                return true
+            }
+        }
+
         return false
+    }
+
+    private static func statusLocalizationKey(for status: JobStatus) -> String? {
+        switch status {
+        case .pending: nil
+        case .queued: "STATUS_QUEUED"
+        case .running: "STATUS_RUNNING"
+        case .done: "STATUS_DONE"
+        case .notEncoded: "STATUS_NOT_ENCODED"
+        case .skipped: "STATUS_SKIPPED"
+        case .error: "STATUS_ERROR"
+        case .cancelled: "STATUS_CANCELLED"
+        }
+    }
+
+    private static func stageLocalizationKey(for stage: String) -> String? {
+        switch stage {
+        case EngineStage.demux.rawValue: "STAGE_DEMUX"
+        case EngineStage.crack.rawValue: "STAGE_CRACK"
+        case EngineStage.ffmpeg.rawValue: "STAGE_FFMPEG"
+        case EngineStage.subtitles.rawValue: "STAGE_SUBTITLES"
+        case EngineStage.download.rawValue: "STAGE_DOWNLOAD"
+        default: nil
+        }
     }
 }

@@ -108,10 +108,26 @@ ICON_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "${INFO_PLIST}
 [[ "${ICON_NAME}" == "AppIcon" ]] || fail "CFBundleIconName expected 'AppIcon', got '${ICON_NAME}'"
 pass "CFBundleIconName == AppIcon"
 
-# 3. Verify compiled Assets.car, AppIcon.icns, bundled MIT ArtCNN model, and GPL-3.0 notices.
+# 3. Verify compiled Assets.car (including macOS 27 Liquid Glass IconGroup), AppIcon.icns, bundled MIT ArtCNN model, and GPL-3.0 notices.
 ASSETS_CAR="${APP_PATH}/Contents/Resources/Assets.car"
 [[ -s "${ASSETS_CAR}" ]] || fail "Contents/Resources/Assets.car missing or empty"
 pass "Contents/Resources/Assets.car exists ($(stat -f%z "${ASSETS_CAR}") bytes)"
+
+ASSETUTIL_INFO="$(xcrun assetutil --info "${ASSETS_CAR}" 2>/dev/null || true)"
+[[ -n "${ASSETUTIL_INFO}" ]] || fail "xcrun assetutil --info failed on ${ASSETS_CAR}"
+python3 - "${ASSETUTIL_INFO}" <<'PY' || fail "Contents/Resources/Assets.car missing macOS 27 Liquid Glass IconGroup (AppIcon.icon not compiled?)"
+import json, sys
+
+entries = json.loads(sys.argv[1])
+has_icon_group = any(
+    isinstance(item, dict) and item.get("AssetType") == "IconGroup"
+    for item in entries
+)
+if not has_icon_group:
+    sys.stderr.write("Assets.car does not contain any AssetType == 'IconGroup' entries\n")
+    sys.exit(1)
+PY
+pass "Contents/Resources/Assets.car contains compiled macOS 27 Liquid Glass IconGroup"
 
 APP_ICNS="${APP_PATH}/Contents/Resources/AppIcon.icns"
 [[ -s "${APP_ICNS}" ]] || fail "Contents/Resources/AppIcon.icns missing or empty"

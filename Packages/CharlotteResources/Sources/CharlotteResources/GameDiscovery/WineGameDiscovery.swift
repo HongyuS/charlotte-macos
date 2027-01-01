@@ -30,6 +30,16 @@ public enum GameDiscoverySource: String, Sendable, CaseIterable, Codable, Hashab
     case crossOver
     case yaagl
     case genericWine
+
+    /// `true` when this installation was explicitly supplied by the user (manual folder or `CHARLOTTE_GAME_DIR`).
+    public var isManual: Bool {
+        self == .explicitOverride
+    }
+
+    /// `true` when this installation was discovered automatically from macOS Wine or launcher tiers.
+    public var isAutoDetected: Bool {
+        !isManual
+    }
 }
 
 /// A validated macOS Wine Genshin Impact installation strictly anchored to
@@ -42,6 +52,16 @@ public struct DiscoveredGameInstall: Sendable, Equatable, Hashable, Codable {
     public let videoDirectory: URL?
     public let fontDirectory: URL?
     public let winePrefix: URL?
+
+    /// `true` when this installation came from manual configuration (`.explicitOverride`).
+    public var isManual: Bool {
+        source.isManual
+    }
+
+    /// `true` when this installation came from auto-detection tiers (Tiers 2–6).
+    public var isAutoDetected: Bool {
+        source.isAutoDetected
+    }
 
     public init(
         region: GameRegion,
@@ -67,13 +87,28 @@ public struct DiscoveredGameInstall: Sendable, Equatable, Hashable, Codable {
 public struct WineGameDiscovery: Sendable {
     /// Injectable environment & search paths for deterministic unit testing.
     public struct Configuration: Sendable {
-        public let explicitGameDirectory: URL?
+        /// Explicitly configured user game directories scanned in Tier 1 (may contain multiple CN/Global installs).
+        public var explicitGameDirectories: [URL]
+
+        /// Backward-compatible single-directory accessor mapped to the first entry of `explicitGameDirectories`.
+        public var explicitGameDirectory: URL? {
+            get { explicitGameDirectories.first }
+            set {
+                if let newValue {
+                    explicitGameDirectories = [newValue]
+                } else {
+                    explicitGameDirectories = []
+                }
+            }
+        }
+
         public let environment: [String: String]
         public let homeDirectory: URL
         public let applicationSupportDirectory: URL
         public let runningProcessesProvider: @Sendable () -> [InspectedProcess]
 
         public init(
+            explicitGameDirectories: [URL] = [],
             explicitGameDirectory: URL? = nil,
             environment: [String: String] = ProcessInfo.processInfo.environment,
             homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -82,7 +117,12 @@ public struct WineGameDiscovery: Sendable {
                 ProcessInspector.snapshotRunningProcesses()
             }
         ) {
-            self.explicitGameDirectory = explicitGameDirectory
+            var combined: [URL] = []
+            if let explicitGameDirectory {
+                combined.append(explicitGameDirectory)
+            }
+            combined.append(contentsOf: explicitGameDirectories)
+            self.explicitGameDirectories = combined
             self.environment = environment
             self.homeDirectory = homeDirectory
             self.applicationSupportDirectory = applicationSupportDirectory
@@ -162,7 +202,127 @@ public struct WineGameDiscovery: Sendable {
 
     /// Validates a single directory as a Genshin Impact install, strictly requiring either
     /// `GenshinImpact_Data` or `YuanShen_Data`.
+    ///
+    /// Accepts `<gameDir>`, `<gameDir>/{GenshinImpact_Data,YuanShen_Data}`, or a descendant inside
+    /// those data directories. For `.explicitOverride` user selections, also resolves a parent Wine
+    /// prefix/bottle folder (via `user.reg` or standard `drive_c` paths) or an immediate parent folder
+    /// containing valid Genshin Impact installation subdirectories.
     public static func validateGameDirectory(
+        _ directory: URL,
+        preferredRegion: GameRegion? = nil,
+        source: GameDiscoverySource = .explicitOverride,
+        winePrefix: URL? = nil
+    ) -> DiscoveredGameInstall? {
+        if let direct = validateDirectGameDirectory(
+            directory,
+            preferredRegion: preferredRegion,
+            source: source,
+            winePrefix: winePrefix
+        ) {
+            return direct
+        }
+        guard source == .explicitOverride else {
+            return nil
+        }
+        return validateGameDirectories(
+            in: directory,
+            preferredRegion: preferredRegion,
+            source: source,
+            winePrefix: winePrefix
+        ).first
+    }
+
+    /// Validates a user-chosen folder and returns ALL deduplicated Genshin Impact installations anchored
+    /// strictly to `GenshinImpact_Data` or `YuanShen_Data` (supporting direct game roots, data folders,
+    /// Wine bottles/prefixes, or parent folders containing both CN and Global installs).
+    public static func validateGameDirectories(
+        in directory: URL,
+        preferredRegion: GameRegion? = nil,
+        source: GameDiscoverySource = .explicitOverride,
+        winePrefix: URL? = nil
+    ) -> [DiscoveredGameInstall] {
+        if let direct = validateDirectGameDirectory(
+            directory,
+            preferredRegion: preferredRegion,
+            source: source,
+            winePrefix: winePrefix
+        ) {
+            return [direct]
+        }
+
+        let fm = FileManager.default
+        let canonical = CharlotteFileOps.canonicalURL(for: directory)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: canonical.path, isDirectory: &isDir), isDir.boolValue else {
+            return []
+        }
+
+        var results: [DiscoveredGameInstall] = []
+        var seenPaths = Set<String>()
+        func appendUnique(_ install: DiscoveredGameInstall) {
+            let key = CharlotteFileOps.canonicalURL(for: install.gameDirectory).path
+            if seenPaths.insert(key).inserted {
+                results.append(install)
+            }
+        }
+
+        // 1. Wine prefix / bottle (`user.reg` + `dosdevices/<drive>:`)
+        for install in discoverFromWinePrefixStatic(canonical, source: source) {
+            appendUnique(install)
+        }
+
+        // 2. Standard Wine `drive_c` Genshin Impact directories inside a prefix folder
+        let driveC = canonical.appendingPathComponent("drive_c", isDirectory: true)
+        var driveCIsDir: ObjCBool = false
+        if fm.fileExists(atPath: driveC.path, isDirectory: &driveCIsDir), driveCIsDir.boolValue {
+            let resolvedPrefix = winePrefix ?? canonical
+            let driveCCandidates = [
+                "Program Files/Genshin Impact/Genshin Impact game",
+                "Program Files/Genshin Impact/Genshin Impact Game",
+                "Program Files/Genshin Impact",
+                "Program Files/YuanShen/Genshin Impact Game",
+                "Program Files (x86)/Genshin Impact/Genshin Impact game",
+                "Program Files (x86)/Genshin Impact/Genshin Impact Game",
+            ]
+            for rel in driveCCandidates {
+                let candidate = driveC.appendingPathComponent(rel, isDirectory: true)
+                if let validated = validateDirectGameDirectory(
+                    candidate,
+                    preferredRegion: preferredRegion,
+                    source: source,
+                    winePrefix: resolvedPrefix
+                ) {
+                    appendUnique(validated)
+                }
+            }
+        }
+
+        // 3. Immediate child directories (e.g., parent folder containing `CN_Game` and `OS_Game`)
+        if let children = try? fm.contentsOfDirectory(
+            at: canonical,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                var childIsDir: ObjCBool = false
+                guard fm.fileExists(atPath: child.path, isDirectory: &childIsDir), childIsDir.boolValue else {
+                    continue
+                }
+                if let validated = validateDirectGameDirectory(
+                    child,
+                    preferredRegion: preferredRegion,
+                    source: source,
+                    winePrefix: winePrefix
+                ) {
+                    appendUnique(validated)
+                }
+            }
+        }
+
+        return results
+    }
+
+    private static func validateDirectGameDirectory(
         _ directory: URL,
         preferredRegion: GameRegion? = nil,
         source: GameDiscoverySource,
@@ -171,19 +331,19 @@ public struct WineGameDiscovery: Sendable {
         let fm = FileManager.default
         let canonical = CharlotteFileOps.canonicalURL(for: directory)
 
-        // Allow callers to pass either `<gameDir>` or `<gameDir>/{GenshinImpact_Data,YuanShen_Data}`.
-        let lastComponent = canonical.lastPathComponent
-        let baseDir: URL
-        let forcedRegion: GameRegion?
-        if lastComponent == GameRegion.global.dataDirectoryName {
-            baseDir = canonical.deletingLastPathComponent()
-            forcedRegion = .global
-        } else if lastComponent == GameRegion.cn.dataDirectoryName {
-            baseDir = canonical.deletingLastPathComponent()
-            forcedRegion = .cn
-        } else {
-            baseDir = canonical
-            forcedRegion = preferredRegion
+        // Allow callers to pass `<gameDir>`, `<gameDir>/{GenshinImpact_Data,YuanShen_Data}`,
+        // or a subdirectory nested inside `{GenshinImpact_Data,YuanShen_Data}`.
+        var baseDir = canonical
+        var forcedRegion = preferredRegion
+        let components = canonical.pathComponents
+        if let dataIdx = components.lastIndex(where: {
+            $0 == GameRegion.global.dataDirectoryName || $0 == GameRegion.cn.dataDirectoryName
+        }), dataIdx > 0 {
+            let matchedName = components[dataIdx]
+            let parentComponents = Array(components[0..<dataIdx])
+            let parentPath = NSString.path(withComponents: parentComponents)
+            baseDir = CharlotteFileOps.canonicalURL(for: URL(fileURLWithPath: parentPath, isDirectory: true))
+            forcedRegion = (matchedName == GameRegion.global.dataDirectoryName) ? .global : .cn
         }
 
         let regionsToCheck: [GameRegion]
@@ -236,10 +396,7 @@ public struct WineGameDiscovery: Sendable {
     // MARK: - Tier Implementations
 
     private func discoverTier1ExplicitOverride() -> [DiscoveredGameInstall] {
-        var candidates: [URL] = []
-        if let explicit = configuration.explicitGameDirectory {
-            candidates.append(explicit)
-        }
+        var candidates: [URL] = configuration.explicitGameDirectories
         if let envPath = configuration.environment["CHARLOTTE_GAME_DIR"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !envPath.isEmpty
@@ -247,8 +404,8 @@ public struct WineGameDiscovery: Sendable {
             let expanded = (envPath as NSString).expandingTildeInPath
             candidates.append(URL(fileURLWithPath: expanded, isDirectory: true))
         }
-        return candidates.compactMap {
-            Self.validateGameDirectory($0, source: .explicitOverride)
+        return candidates.flatMap {
+            Self.validateGameDirectories(in: $0, source: .explicitOverride)
         }
     }
 
@@ -464,6 +621,13 @@ public struct WineGameDiscovery: Sendable {
         _ prefixURL: URL,
         source: GameDiscoverySource
     ) -> [DiscoveredGameInstall] {
+        Self.discoverFromWinePrefixStatic(prefixURL, source: source)
+    }
+
+    private static func discoverFromWinePrefixStatic(
+        _ prefixURL: URL,
+        source: GameDiscoverySource
+    ) -> [DiscoveredGameInstall] {
         let userRegURL = prefixURL.appendingPathComponent("user.reg", isDirectory: false)
         guard FileManager.default.fileExists(atPath: userRegURL.path) else {
             return []
@@ -477,7 +641,7 @@ public struct WineGameDiscovery: Sendable {
             ) else {
                 continue
             }
-            if let validated = Self.validateGameDirectory(
+            if let validated = validateDirectGameDirectory(
                 resolvedURL,
                 preferredRegion: match.region,
                 source: source,

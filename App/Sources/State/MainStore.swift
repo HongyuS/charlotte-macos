@@ -52,7 +52,24 @@ public final class MainStore {
     public private(set) var settings: CharlotteSettings
     public private(set) var appearance: AppAppearance
     public private(set) var discoveredGameInstalls: [DiscoveredGameInstall] = []
-    public private(set) var explicitGameDirectory: URL?
+
+    /// Alias for `discoveredGameInstalls` containing both auto-detected and manual installations.
+    public var discoveredInstalls: [DiscoveredGameInstall] {
+        discoveredGameInstalls
+    }
+
+    /// Persisted user-added Genshin Impact game directories (`settings.manualGameDirectories`).
+    public var manualGameDirectories: [String] {
+        settings.manualGameDirectories
+    }
+
+    /// Backward-compatible single-directory accessor mapped to the first persisted manual directory.
+    public var explicitGameDirectory: URL? {
+        settings.manualGameDirectories.first.map { URL(fileURLWithPath: $0, isDirectory: true) }
+    }
+
+    private let autoSyncSubtitles: Bool
+    private let userDefaults: UserDefaults
 
     // MARK: - Queue State (STRICTLY DECOUPLED Selection vs Batch Checkmarks)
 
@@ -128,6 +145,8 @@ public final class MainStore {
         self.paths = paths
         let resolvedSettingsStore = settingsStore ?? SettingsStore(paths: paths)
         self.settingsStore = resolvedSettingsStore
+        self.autoSyncSubtitles = autoSyncSubtitles
+        self.userDefaults = appearanceDefaults
 
         let loadResult = resolvedSettingsStore.load()
         self.settings = loadResult.settings
@@ -156,7 +175,12 @@ public final class MainStore {
             self.gpuProcessor = nil
         }
 
-        let discovery = WineGameDiscovery()
+        let discoveryConfig = WineGameDiscovery.Configuration(
+            explicitGameDirectories: loadResult.settings.manualGameDirectories.map {
+                URL(fileURLWithPath: $0, isDirectory: true)
+            }
+        )
+        let discovery = WineGameDiscovery(configuration: discoveryConfig)
         self.fontManager = FontManager(paths: paths, gameDiscovery: discovery)
         self.engine = CutsceneEngine(
             paths: paths,
@@ -364,12 +388,32 @@ public final class MainStore {
 
     // MARK: - Settings & Localization
 
+    /// Maps a `SupportedLocale` to the corresponding `CFBundleLocalizations` BCP-47 tag
+    /// stored in `AppleLanguages` so native macOS dialogs match on next launch.
+    public static func appleLanguageTag(for locale: SupportedLocale) -> String {
+        switch locale {
+        case .enUS: "en"
+        case .esES: "es"
+        case .jaJP: "ja"
+        case .koKR: "ko"
+        case .ptPT: "pt"
+        case .ruRU: "ru"
+        case .zhCN: "zh-Hans"
+        case .zhTW: "zh-Hant"
+        }
+    }
+
     public func updateSettings(_ mutate: (inout CharlotteSettings) -> Void) {
         let oldLanguage = settings.language
         mutate(&settings)
         persistSettings()
         if settings.language != oldLanguage {
+            syncAppleLanguages(for: settings.language)
             localization.setLocale(settings.language)
+            if isFilterActive {
+                rebuildVisibleItems()
+                notifyQueueChanged()
+            }
             notifyLocaleChanged(settings.language)
         }
         notifySettingsChanged()
@@ -388,14 +432,23 @@ public final class MainStore {
         guard settings.language != locale || localization.currentLocale != locale else { return }
         settings.language = locale
         persistSettings()
+        syncAppleLanguages(for: locale)
         localization.setLocale(locale)
+        if isFilterActive {
+            rebuildVisibleItems()
+            notifyQueueChanged()
+        }
         notifySettingsChanged()
         notifyLocaleChanged(locale)
     }
 
+    private func syncAppleLanguages(for locale: SupportedLocale) {
+        userDefaults.set([Self.appleLanguageTag(for: locale)], forKey: "AppleLanguages")
+    }
+
     public func setAppearance(_ newAppearance: AppAppearance) {
         appearance = newAppearance
-        newAppearance.save()
+        newAppearance.save(to: userDefaults)
         newAppearance.apply()
         notifySettingsChanged()
     }
@@ -410,11 +463,15 @@ public final class MainStore {
     public func resetAllSettingsToDefaults() {
         let previousLanguage = settings.language
         settings = CharlotteSettings()
-        explicitGameDirectory = nil
-        rebuildFontAndEngineForGameDirectory()
         persistSettings()
+        refreshGameDiscovery()
         if settings.language != previousLanguage {
+            syncAppleLanguages(for: settings.language)
             localization.setLocale(settings.language)
+            if isFilterActive {
+                rebuildVisibleItems()
+                notifyQueueChanged()
+            }
             notifyLocaleChanged(settings.language)
         }
         notifySettingsChanged()
@@ -434,21 +491,105 @@ public final class MainStore {
     // MARK: - Wine Game Discovery
 
     public func refreshGameDiscovery() {
-        let config = WineGameDiscovery.Configuration(explicitGameDirectory: explicitGameDirectory)
+        let config = WineGameDiscovery.Configuration(
+            explicitGameDirectories: settings.manualGameDirectories.map {
+                URL(fileURLWithPath: $0, isDirectory: true)
+            }
+        )
         let discovery = WineGameDiscovery(configuration: config)
         discoveredGameInstalls = discovery.discoverInstalls()
-        rebuildFontAndEngineForGameDirectory()
+        rebuildFontAndEngine(with: discovery)
         notifyGameDiscoveryChanged()
     }
 
-    public func setExplicitGameDirectory(_ directory: URL?) {
-        explicitGameDirectory = directory
+    /// Validates one or more user-selected folders, persists newly added canonical Genshin Impact
+    /// game roots into `settings.manualGameDirectories`, and refreshes discovery.
+    ///
+    /// - Returns: Newly persisted installations (`added`) and any selected folders containing no valid
+    ///   `GenshinImpact_Data` or `YuanShen_Data` directory (`invalid`).
+    @discardableResult
+    public func addManualGameDirectories(
+        _ urls: [URL]
+    ) -> (added: [DiscoveredGameInstall], invalid: [URL]) {
+        var existingCanonical = Set(
+            settings.manualGameDirectories.map {
+                CharlotteFileOps.canonicalURL(for: URL(fileURLWithPath: $0, isDirectory: true)).path
+            }
+        )
+        var addedInstalls: [DiscoveredGameInstall] = []
+        var invalidURLs: [URL] = []
+        var newPaths: [String] = []
+
+        for url in urls {
+            let validated = WineGameDiscovery.validateGameDirectories(in: url, source: .explicitOverride)
+            if validated.isEmpty {
+                invalidURLs.append(url)
+                continue
+            }
+            for install in validated {
+                let canonicalPath = CharlotteFileOps.canonicalURL(for: install.gameDirectory).path
+                if existingCanonical.insert(canonicalPath).inserted {
+                    newPaths.append(canonicalPath)
+                    addedInstalls.append(install)
+                }
+            }
+        }
+
+        if !newPaths.isEmpty {
+            updateSettings { s in
+                s.manualGameDirectories.append(contentsOf: newPaths)
+            }
+        }
+        if !addedInstalls.isEmpty || (!urls.isEmpty && invalidURLs.count < urls.count) {
+            refreshGameDiscovery()
+        }
+        return (added: addedInstalls, invalid: invalidURLs)
+    }
+
+    /// Removes a persisted manual game directory by canonical or exact path and refreshes discovery.
+    public func removeManualGameDirectory(_ path: String) {
+        let targetCanonical = CharlotteFileOps.canonicalURL(
+            for: URL(fileURLWithPath: path, isDirectory: true)
+        ).path
+        let originalCount = settings.manualGameDirectories.count
+        let filtered = settings.manualGameDirectories.filter { stored in
+            if stored == path { return false }
+            let storedCanonical = CharlotteFileOps.canonicalURL(
+                for: URL(fileURLWithPath: stored, isDirectory: true)
+            ).path
+            return storedCanonical != targetCanonical
+        }
+        guard filtered.count != originalCount else { return }
+        updateSettings { s in
+            s.manualGameDirectories = filtered
+        }
         refreshGameDiscovery()
     }
 
-    private func rebuildFontAndEngineForGameDirectory() {
-        let config = WineGameDiscovery.Configuration(explicitGameDirectory: explicitGameDirectory)
-        let discovery = WineGameDiscovery(configuration: config)
+    /// Returns `true` iff `path` is persisted in `settings.manualGameDirectories`.
+    public func isPersistedManualGameDirectory(_ path: String) -> Bool {
+        let targetCanonical = CharlotteFileOps.canonicalURL(
+            for: URL(fileURLWithPath: path, isDirectory: true)
+        ).path
+        return settings.manualGameDirectories.contains { stored in
+            stored == path
+                || CharlotteFileOps.canonicalURL(for: URL(fileURLWithPath: stored, isDirectory: true)).path == targetCanonical
+        }
+    }
+
+    /// Compatibility wrapper forwarding to `addManualGameDirectories(_:)` (or clearing manual entries on `nil`).
+    public func setExplicitGameDirectory(_ directory: URL?) {
+        if let directory {
+            _ = addManualGameDirectories([directory])
+        } else {
+            if !settings.manualGameDirectories.isEmpty {
+                updateSettings { $0.manualGameDirectories.removeAll() }
+            }
+            refreshGameDiscovery()
+        }
+    }
+
+    private func rebuildFontAndEngine(with discovery: WineGameDiscovery) {
         fontManager = FontManager(paths: paths, gameDiscovery: discovery)
         engine = CutsceneEngine(
             paths: paths,
@@ -459,7 +600,7 @@ public final class MainStore {
             videoProcessor: gpuProcessor,
             recoveredKeysStore: recoveredKeysStore,
             localization: localization,
-            autoSyncSubtitles: true
+            autoSyncSubtitles: autoSyncSubtitles
         )
     }
 
@@ -492,7 +633,7 @@ public final class MainStore {
                         level: .error,
                         message: localization.gui("FOLDER_UNREADABLE_LOG", values: [
                             "folder": url.path,
-                            "error": "Could not enumerate directory.",
+                            "error": localization.gui("MAC_STORE_DIR_ENUM_FAILED"),
                         ])
                     )
                 }
@@ -657,7 +798,9 @@ public final class MainStore {
     }
 
     private func rebuildVisibleItems() {
-        var filtered = allItems.filter { $0.matches(searchText: filterSearchText, scope: filterScope) }
+        var filtered = allItems.filter {
+            $0.matches(searchText: filterSearchText, scope: filterScope, localization: localization)
+        }
         filtered.sort { lhs, rhs in
             let order: ComparisonResult
             switch sortKey {
@@ -819,7 +962,7 @@ public final class MainStore {
                     videoProcessor: self.gpuProcessor,
                     recoveredKeysStore: self.recoveredKeysStore,
                     localization: self.localization,
-                    autoSyncSubtitles: true
+                    autoSyncSubtitles: self.autoSyncSubtitles
                 )
             } else {
                 runEngine = self.engine
@@ -1140,7 +1283,7 @@ public final class MainStore {
                     activeRunCompletedJobs += 1
                 }
             } else if activity == .cracking {
-                let reason = crack.reason ?? "Unrecoverable"
+                let reason = crack.reason ?? localization.gui("MAC_STORE_UNRECOVERABLE")
                 allItems[idx].status = .error
                 allItems[idx].detail = reason
                 allItems[idx].hasProgress = true

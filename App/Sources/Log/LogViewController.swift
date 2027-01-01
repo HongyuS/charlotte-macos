@@ -10,9 +10,9 @@ import Foundation
 public final class LogTextView: NSTextView {
     public var onCopyAll: (() -> Void)?
     public var onClearLog: (() -> Void)?
-    public var localizedCopyTitle: String = "Copy"
-    public var localizedCopyAllTitle: String = "Copy All"
-    public var localizedClearTitle: String = "Clear"
+    public var localizedCopyTitle: String = ""
+    public var localizedCopyAllTitle: String = ""
+    public var localizedClearTitle: String = ""
 
     public override func menu(for event: NSEvent) -> NSMenu? {
         let menu = NSMenu()
@@ -70,6 +70,9 @@ public final class LogViewController: NSViewController {
 
     private var renderedLineCount = 0
     private var lastRenderedSequenceID: UInt64 = 0
+    private var isPinnedToBottom = true
+    private var isProgrammaticScroll = false
+    private var lastClipSize: NSSize = .zero
     private var observerIDs: [UUID] = []
 
     public init(store: MainStore) {
@@ -136,7 +139,7 @@ public final class LogViewController: NSViewController {
         textView.drawsBackground = true
         textView.backgroundColor = .textBackgroundColor
         textView.writingToolsBehavior = .none
-        textView.textContainerInset = NSSize(width: 8, height: 6)
+        textView.textContainerInset = NSSize(width: 8, height: 8)
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
@@ -147,6 +150,13 @@ public final class LogViewController: NSViewController {
         textView.onClearLog = { [weak self] in self?.clearLog(nil) }
 
         scrollView.documentView = textView
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleClipViewBoundsChanged(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
 
         root.addSubview(header)
         root.addSubview(scrollView)
@@ -176,11 +186,70 @@ public final class LogViewController: NSViewController {
         syncExistingEntries()
     }
 
+    public override func viewDidLayout() {
+        super.viewDidLayout()
+        let clipSize = scrollView.contentView.bounds.size
+        if clipSize.width > 0, clipSize.height > 0, clipSize != lastClipSize {
+            lastClipSize = clipSize
+            if isPinnedToBottom {
+                scrollToBottom()
+            }
+        }
+    }
+
     public func cleanupObservers() {
+        NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: nil)
         for id in observerIDs {
             store.removeObserver(id)
         }
         observerIDs.removeAll()
+    }
+
+    /// Ensures layout for the latest log entries and scrolls strictly to the bottom (with bottom inset padding).
+    public func scrollToBottom() {
+        guard isViewLoaded else { return }
+        if let layoutManager = textView.layoutManager, let textContainer = textView.textContainer {
+            let contentWidth = max(1.0, scrollView.contentView.bounds.width)
+            if abs(textView.frame.width - contentWidth) > 0.5 {
+                var f = textView.frame
+                f.size.width = contentWidth
+                textView.frame = f
+            }
+            textContainer.containerSize = NSSize(
+                width: max(1.0, contentWidth - textView.textContainerInset.width * 2),
+                height: CGFloat.greatestFiniteMagnitude
+            )
+            layoutManager.ensureLayout(for: textContainer)
+            let usedRect = layoutManager.usedRect(for: textContainer)
+            let requiredHeight = ceil(usedRect.height + textView.textContainerInset.height * 2)
+            let clipHeight = scrollView.contentView.bounds.height
+            let targetHeight = max(requiredHeight, clipHeight)
+            if abs(textView.frame.height - targetHeight) > 0.5 {
+                var frame = textView.frame
+                frame.size.height = targetHeight
+                textView.frame = frame
+            }
+        }
+
+        let clipView = scrollView.contentView
+        let maxY = max(0.0, textView.frame.height - clipView.bounds.height)
+        isProgrammaticScroll = true
+        clipView.scroll(to: NSPoint(x: 0, y: maxY))
+        scrollView.reflectScrolledClipView(clipView)
+        isProgrammaticScroll = false
+        isPinnedToBottom = true
+    }
+
+    /// Scrolls to the bottom if the log view is currently pinned to the newest line (e.g., on drawer reveal).
+    public func scrollToBottomIfPinned() {
+        if isPinnedToBottom {
+            scrollToBottom()
+        }
+    }
+
+    @objc private func handleClipViewBoundsChanged(_ notification: Notification) {
+        guard !isProgrammaticScroll else { return }
+        isPinnedToBottom = isScrolledToBottom()
     }
 
     private func bindStore() {
@@ -222,7 +291,7 @@ public final class LogViewController: NSViewController {
               let storage = textView.textStorage else { return }
         lastRenderedSequenceID = entry.sequenceID
 
-        let wasPinned = isScrolledToBottom()
+        let wasPinned = isPinnedToBottom || isScrolledToBottom()
         let prefix = renderedLineCount > 0 ? "\n" : ""
         let attr = attributedString(for: entry, prefix: prefix)
 
@@ -251,7 +320,7 @@ public final class LogViewController: NSViewController {
         storage.endEditing()
 
         if wasPinned {
-            textView.scrollToEndOfDocument(nil)
+            scrollToBottom()
         }
         updateCountLabel()
     }
@@ -263,13 +332,14 @@ public final class LogViewController: NSViewController {
             storage.endEditing()
         }
         renderedLineCount = 0
+        isPinnedToBottom = true
         updateCountLabel()
     }
 
     private func isScrolledToBottom() -> Bool {
         let clipBounds = scrollView.contentView.bounds
         let docHeight = textView.frame.height
-        return clipBounds.maxY >= (docHeight - 4.0)
+        return clipBounds.maxY >= (docHeight - 8.0)
     }
 
     private func attributedString(for entry: LogEntry, prefix: String) -> NSAttributedString {

@@ -68,17 +68,22 @@ struct AssetManagerTests {
         #expect(await manager.verifyInstalledCards() == .notInstalled)
 
         let status = try await manager.installCardAssetsFromLocalArchive(archiveFile)
-        if case .installed(let commit, let fileCount, let diskBytes) = status {
+        if case .installed(let commit, let cutsceneCount, let fileCount, let diskBytes) = status {
             #expect(commit == manifest.upstreamCommit)
+            #expect(cutsceneCount == 1)
             #expect(fileCount == 2)
             #expect(diskBytes > Int64(manifest.totalBytes))
+            #expect(status.cutsceneCount == 1)
+            #expect(status.fileCount == 2)
+            #expect(status.diskUsageBytes == diskBytes)
         } else {
             Issue.record("Expected .installed status, got \(status)")
         }
 
         let verified = await manager.verifyInstalledCards()
-        if case .installed(let commit, let fileCount, _) = verified {
+        if case .installed(let commit, let cutsceneCount, let fileCount, _) = verified {
             #expect(commit == manifest.upstreamCommit)
+            #expect(cutsceneCount == 1)
             #expect(fileCount == 2)
         } else {
             Issue.record("Expected verified .installed status, got \(verified)")
@@ -309,8 +314,9 @@ struct AssetManagerTests {
         #expect(before == .corrupted(missingFiles: [], mismatchedFiles: ["textures/b.npz"]))
 
         let repaired = try await manager.repairOrUpdateCardAssetsPerFile()
-        if case .installed(let commit, let count, _) = repaired {
+        if case .installed(let commit, let cutsceneCount, let count, _) = repaired {
             #expect(commit == manifest.upstreamCommit)
+            #expect(cutsceneCount == 1)
             #expect(count == 2)
         } else {
             Issue.record("Expected .installed after repair, got \(repaired)")
@@ -541,6 +547,113 @@ struct AssetManagerTests {
         task.cancel()
         await #expect(throws: CancellationError.self) {
             _ = try await task.value
+        }
+    }
+
+    @Test func `installCardAssets removes downloaded archive from cache and reports cutsceneCount and fileCount`() async throws {
+        let root = try TestFixtures.makeTempDirectory(prefix: "AssetsArchiveCleanup")
+        defer { TestFixtures.removeTempDirectory(root) }
+        let paths = CharlottePaths(
+            dataDirectory: root.appendingPathComponent("AppSupport/Charlotte", isDirectory: true),
+            cacheDirectory: root.appendingPathComponent("Caches/Charlotte", isDirectory: true)
+        )
+
+        // Verify bundled manifest cutscene count helper before any download.
+        #expect(AssetManager.manifestSupportedCutsceneCount == 8)
+        let bundledManager = try AssetManager(paths: paths, minimumFreeSpaceMultiplier: 0)
+        #expect(bundledManager.manifestSupportedCutsceneCount == 8)
+
+        // Build a synthetic 8-cutscene, 183-file manifest matching bundled counts.
+        let bundled = try CardsManifest.loadBundled()
+        var entries: [CardsManifest.FileEntry] = []
+        var tarInputs: [TestFixtures.TarMemberSpec] = []
+        var totalBytes = 0
+        for (idx, fileEntry) in bundled.files.enumerated() {
+            let payload = Data("file-\(idx)".utf8)
+            totalBytes += payload.count
+            entries.append(.init(
+                path: fileEntry.path,
+                size: payload.count,
+                sha256: AssetManager.sha256Hex(of: payload)
+            ))
+            tarInputs.append(.init(name: "charlotte-test/cards/data/\(fileEntry.path)", data: payload))
+        }
+        let manifest = CardsManifest(
+            upstreamRepo: bundled.upstreamRepo,
+            upstreamCommit: "1111111111111111111111111111111111111111",
+            archiveURL: "https://example.invalid/cards.tar.gz",
+            rawBaseURL: "https://example.invalid/raw/cards/data",
+            supportedStems: bundled.supportedStems,
+            totalBytes: totalBytes,
+            files: entries
+        )
+        let archiveData = try TestFixtures.makeTarGz(tarInputs)
+
+        struct LocalWritingTransport: AssetDownloadTransport {
+            let archiveBytes: Data
+            func downloadArchive(
+                from url: URL,
+                destinationURL: URL,
+                resumeDataURL: URL,
+                onProgress: @escaping @Sendable (Int64, Int64?) -> Void
+            ) async throws -> URL {
+                try FileManager.default.createDirectory(
+                    at: destinationURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try archiveBytes.write(to: destinationURL)
+                try Data("stale-resume".utf8).write(to: resumeDataURL)
+                onProgress(Int64(archiveBytes.count), Int64(archiveBytes.count))
+                return destinationURL
+            }
+        }
+
+        let manager = try AssetManager(
+            paths: paths,
+            manifest: manifest,
+            downloadTransport: LocalWritingTransport(archiveBytes: archiveData),
+            minimumFreeSpaceMultiplier: 0
+        )
+
+        let installedStatus = try await manager.installCardAssets()
+        if case .installed(let commit, let cutsceneCount, let fileCount, let diskBytes) = installedStatus {
+            #expect(commit == manifest.upstreamCommit)
+            #expect(cutsceneCount == 8)
+            #expect(fileCount == 183)
+            #expect(diskBytes >= Int64(totalBytes))
+        } else {
+            Issue.record("Expected .installed status, got \(installedStatus)")
+        }
+
+        // Downloaded archive and resume file MUST be removed automatically after install.
+        let expectedCachedArchive = paths.downloadsCacheDirectory
+            .appendingPathComponent("cards-\(manifest.upstreamCommit.prefix(12)).tar.gz")
+        #expect(!FileManager.default.fileExists(atPath: expectedCachedArchive.path))
+        #expect(await manager.diskUsage(for: .downloadCache) == 0)
+
+        // When a newer manifest commit is loaded, verifyInstalledCards reports .needsUpdate with counts & diskBytes.
+        let newerManifest = CardsManifest(
+            upstreamRepo: manifest.upstreamRepo,
+            upstreamCommit: "2222222222222222222222222222222222222222",
+            archiveURL: manifest.archiveURL,
+            rawBaseURL: manifest.rawBaseURL,
+            supportedStems: manifest.supportedStems,
+            totalBytes: manifest.totalBytes,
+            files: manifest.files
+        )
+        let newerManager = try AssetManager(paths: paths, manifest: newerManifest, minimumFreeSpaceMultiplier: 0)
+        let updateStatus = await newerManager.verifyInstalledCards()
+        if case .needsUpdate(let installedCommit, let expectedCommit, let cutsceneCount, let fileCount, let diskBytes) = updateStatus {
+            #expect(installedCommit == manifest.upstreamCommit)
+            #expect(expectedCommit == newerManifest.upstreamCommit)
+            #expect(cutsceneCount == 8)
+            #expect(fileCount == 183)
+            #expect(diskBytes >= Int64(totalBytes))
+            #expect(updateStatus.cutsceneCount == 8)
+            #expect(updateStatus.fileCount == 183)
+            #expect(updateStatus.diskUsageBytes == diskBytes)
+        } else {
+            Issue.record("Expected .needsUpdate status, got \(updateStatus)")
         }
     }
 }

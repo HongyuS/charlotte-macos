@@ -102,7 +102,7 @@ public final class NameCellView: NSTableCellView {
     private let cardBadge: NSImageView = {
         let iv = NSImageView()
         iv.translatesAutoresizingMaskIntoConstraints = false
-        iv.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Animated Name Card")
+        iv.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
         iv.contentTintColor = CharlotteTheme.accent
         iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
         iv.setContentHuggingPriority(.required, for: .horizontal)
@@ -131,11 +131,14 @@ public final class NameCellView: NSTableCellView {
         fatalError("init(coder:) is not supported")
     }
 
-    public func configure(item: QueueItem) {
+    public func configure(item: QueueItem, localization: LocalizationStore) {
         label.stringValue = item.fileName
         let dimmed = (item.status == .done || item.status == .skipped)
         label.textColor = dimmed ? .secondaryLabelColor : .labelColor
         cardBadge.isHidden = !item.hasNameCard
+        let badgeDescription = localization.gui("MAC_QUEUE_NAME_CARD_A11Y")
+        cardBadge.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: badgeDescription)
+        cardBadge.toolTip = badgeDescription
         toolTip = item.url.path
     }
 }
@@ -262,7 +265,7 @@ public final class KeyCellView: NSTableCellView {
             iconView.isHidden = false
             iconView.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)
             iconView.contentTintColor = CharlotteTheme.success
-            label.stringValue = item.streamCipher ? "7.1+" : "Ready"
+            label.stringValue = item.streamCipher ? "7.1+" : localization.gui("MAC_QUEUE_KEY_READY")
             label.textColor = .secondaryLabelColor
             toolTip = localization.gui("KEY_PRESENT_TIP")
         case .missing:
@@ -271,7 +274,7 @@ public final class KeyCellView: NSTableCellView {
             iconView.isHidden = false
             iconView.image = NSImage(systemSymbolName: "key.slash", accessibilityDescription: nil)
             iconView.contentTintColor = .tertiaryLabelColor
-            label.stringValue = "Missing"
+            label.stringValue = localization.gui("MAC_QUEUE_KEY_MISSING")
             label.textColor = .tertiaryLabelColor
             toolTip = localization.gui("KEY_MISSING_TIP")
         case .recovered:
@@ -282,7 +285,7 @@ public final class KeyCellView: NSTableCellView {
             iconView.contentTintColor = CharlotteTheme.accent
             label.stringValue = localization.gui("KEY_RECOVERED")
             label.textColor = CharlotteTheme.accent
-            toolTip = item.videoKey
+            toolTip = localization.gui("KEY_RECOVERED")
             if transitionedToRecovered && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 pillView.alphaValue = 0.0
                 NSAnimationContext.runAnimationGroup { ctx in
@@ -591,12 +594,16 @@ public final class ProgressCellView: NSTableCellView {
         tf.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         tf.textColor = .secondaryLabelColor
         tf.alignment = .right
+        tf.lineBreakMode = .byClipping
+        tf.setContentCompressionResistancePriority(.required, for: .horizontal)
+        tf.setContentHuggingPriority(.required, for: .horizontal)
         return tf
     }()
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         identifier = Self.identifier
+        trackView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         trackView.layer?.addSublayer(fillLayer)
         addSubview(trackView)
         addSubview(percentLabel)
@@ -605,10 +612,10 @@ public final class ProgressCellView: NSTableCellView {
             trackView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
             trackView.centerYAnchor.constraint(equalTo: centerYAnchor),
             trackView.heightAnchor.constraint(equalToConstant: 6),
-            percentLabel.leadingAnchor.constraint(equalTo: trackView.trailingAnchor, constant: 8),
-            percentLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            percentLabel.leadingAnchor.constraint(equalTo: trackView.trailingAnchor, constant: 6),
+            percentLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             percentLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            percentLabel.widthAnchor.constraint(equalToConstant: 36),
+            percentLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 38),
         ])
     }
 

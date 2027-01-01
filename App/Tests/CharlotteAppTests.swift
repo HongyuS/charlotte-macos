@@ -211,10 +211,11 @@ struct CharlotteAppTests {
         #expect(ManualKeyValidator.validateStreamKey(audioKey: "123", aesKey: "deadbeef") == nil)
     }
 
-    @Test("MainMenuBuilder updates BOTH item.title and submenu.title across all 8 locales")
-    func menuBarLiveRelocalizationAllEightLocales() {
+    @Test("MainMenuBuilder updates BOTH item.title, submenu.title, and leaf items across all 8 locales")
+    func menuBarLiveRelocalizationAllEightLocales() throws {
         let loc = LocalizationStore(initialLocale: .enUS)
-        let builder = MainMenuBuilder(localization: loc)
+        let delegate = AppDelegate()
+        let builder = MainMenuBuilder(localization: loc, appDelegate: delegate)
 
         for locale in SupportedLocale.allCases {
             loc.setLocale(locale)
@@ -234,6 +235,25 @@ struct CharlotteAppTests {
             #expect(items[5].submenu?.title == expected.window)
             #expect(items[6].title == expected.help)
             #expect(items[6].submenu?.title == expected.help)
+
+            // Verify previously hardcoded leaf items live-relocalize too.
+            let appSubmenu = try #require(items[0].submenu)
+            #expect(appSubmenu.items.first?.title == loc.gui("ABOUT_CHARLOTTE"))
+            #expect(appSubmenu.items.first?.target === delegate)
+            #expect(appSubmenu.items.last?.title == loc.gui("MAC_MENU_QUIT_APP"))
+
+            let editSubmenu = try #require(items[2].submenu)
+            #expect(editSubmenu.items.first?.title == loc.gui("MAC_MENU_UNDO"))
+
+            let viewSubmenu = try #require(items[4].submenu)
+            #expect(viewSubmenu.items.first?.title == loc.gui("MAC_MENU_TOGGLE_INSPECTOR"))
+
+            let windowSubmenu = try #require(items[5].submenu)
+            #expect(windowSubmenu.items.first?.title == loc.gui("MAC_MENU_MINIMIZE"))
+
+            let helpSubmenu = try #require(items[6].submenu)
+            #expect(helpSubmenu.items.last?.title == loc.gui("MAC_MENU_LICENSE_GPL3"))
+            #expect(helpSubmenu.items.last?.target === delegate)
         }
     }
 
@@ -452,5 +472,283 @@ struct CharlotteAppTests {
         #expect(cardPreflightInvocations == 1)
         #expect(store2.isPreflighting == false)
         #expect(store2.canRunEngine == true)
+    }
+
+    @Test("UpdateChecker parses app semver tags, ignores deps-* tags, and evaluates releases accurately")
+    func updateCheckerSemverFilteringAndEvaluation() {
+        // Strict app semver tag parsing (excludes non-app dependency tags).
+        #expect(UpdateChecker.parseAppReleaseTag("3.0.2") == AppReleaseVersion(major: 3, minor: 0, patch: 2))
+        #expect(UpdateChecker.parseAppReleaseTag("v3.1.0") == AppReleaseVersion(major: 3, minor: 1, patch: 0))
+        #expect(
+            UpdateChecker.parseAppReleaseTag("v3.1.0-beta.2")
+                == AppReleaseVersion(major: 3, minor: 1, patch: 0, prerelease: ["beta", "2"])
+        )
+        #expect(UpdateChecker.parseAppReleaseTag("deps-2026.12.31") == nil)
+        #expect(UpdateChecker.parseAppReleaseTag("nightly") == nil)
+        #expect(UpdateChecker.parseAppReleaseTag("v3.0") == nil)
+        #expect(UpdateChecker.parseAppReleaseTag("v3.1.0-beta..1") == nil)
+
+        // SemVer 2.0.0 comparison rules.
+        #expect(UpdateChecker.isNewerVersion("v3.1.0", than: "3.0.2") == true)
+        #expect(UpdateChecker.isNewerVersion("v3.0.2", than: "3.0.2") == false)
+        #expect(UpdateChecker.isNewerVersion("v3.0.1", than: "3.0.2") == false)
+        #expect(UpdateChecker.isNewerVersion("v3.1.0", than: "3.1.0-beta.1") == true)
+        #expect(UpdateChecker.isNewerVersion("v3.1.0-beta.10", than: "3.1.0-beta.2") == true)
+        #expect(UpdateChecker.isNewerVersion("deps-2026.12.31", than: "3.0.2") == false)
+
+        // Empty or dependency-only releases -> .noPublishedReleases.
+        #expect(UpdateChecker.evaluateReleases([], currentVersion: "3.0.2") == .noPublishedReleases(currentVersion: "3.0.2"))
+
+        let depsOnly = [
+            GitHubRelease(tagName: "deps-2026.12.31", name: "Deps", body: nil, htmlURL: "https://example.com/deps", draft: false, publishedAt: nil),
+            GitHubRelease(tagName: "v3.9.0", name: "Draft", body: nil, htmlURL: "https://example.com/draft", draft: true, publishedAt: nil),
+        ]
+        #expect(UpdateChecker.evaluateReleases(depsOnly, currentVersion: "3.0.2") == .noPublishedReleases(currentVersion: "3.0.2"))
+
+        // Matching current version -> .upToDate.
+        let sameVersion = [
+            GitHubRelease(tagName: "deps-2026.12.31", name: "Deps", body: nil, htmlURL: "https://example.com/deps", draft: false, publishedAt: nil),
+            GitHubRelease(tagName: "v3.0.2", name: "Charlotte 3.0.2", body: nil, htmlURL: "https://example.com/302", draft: false, publishedAt: nil),
+        ]
+        #expect(UpdateChecker.evaluateReleases(sameVersion, currentVersion: "3.0.2") == .upToDate(currentVersion: "3.0.2"))
+
+        // Newer release available -> .updateAvailable.
+        let newerRelease = GitHubRelease(
+            tagName: "v3.1.0",
+            name: "Charlotte 3.1.0",
+            body: "Release notes",
+            htmlURL: "https://github.com/HongyuS/charlotte-macos/releases/tag/v3.1.0",
+            draft: false,
+            publishedAt: "2027-01-01T00:00:00Z"
+        )
+        let mixed = sameVersion + [newerRelease]
+        #expect(
+            UpdateChecker.evaluateReleases(mixed, currentVersion: "3.0.2")
+                == .updateAvailable(latest: newerRelease, currentVersion: "3.0.2")
+        )
+    }
+
+    @Test("MainStore persists multiple CN and Global manual game directories across reloads and rejects invalid folders")
+    func mainStoreMultiDirectoryManualGamePersistence() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("charlotte-multigame-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = CharlottePaths(
+            dataDirectory: tempRoot.appendingPathComponent("data", isDirectory: true),
+            cacheDirectory: tempRoot.appendingPathComponent("cache", isDirectory: true)
+        )
+        let defaultsSuite = UserDefaults(suiteName: "charlotte.multigame.\(UUID().uuidString)")!
+
+        // Build isolated mock CN, Global, and non-Genshin folders.
+        let cnRoot = tempRoot.appendingPathComponent("CN_Game", isDirectory: true)
+        let globalRoot = tempRoot.appendingPathComponent("OS_Game", isDirectory: true)
+        let invalidRoot = tempRoot.appendingPathComponent("OtherGame", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: cnRoot.appendingPathComponent("YuanShen_Data", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: globalRoot.appendingPathComponent("GenshinImpact_Data", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: invalidRoot.appendingPathComponent("StarRail_Data", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+
+        let store = MainStore(
+            paths: paths,
+            localization: LocalizationStore(initialLocale: .enUS),
+            enableGPU: false,
+            autoSyncSubtitles: false,
+            appearanceDefaults: defaultsSuite
+        )
+
+        let result = store.addManualGameDirectories([cnRoot, globalRoot, invalidRoot])
+        #expect(result.added.count == 2)
+        #expect(Set(result.added.map(\.region)) == [.cn, .global])
+        #expect(result.invalid == [invalidRoot])
+        #expect(store.manualGameDirectories.count == 2)
+
+        let canonicalCN = CharlotteFileOps.canonicalURL(for: cnRoot).path
+        let canonicalGlobal = CharlotteFileOps.canonicalURL(for: globalRoot).path
+        #expect(Set(store.manualGameDirectories) == [canonicalCN, canonicalGlobal])
+
+        // Re-adding an existing valid folder deduplicates without reporting it invalid.
+        let duplicateResult = store.addManualGameDirectories([cnRoot])
+        #expect(duplicateResult.added.isEmpty)
+        #expect(duplicateResult.invalid.isEmpty)
+        #expect(store.manualGameDirectories.count == 2)
+
+        // Reload a fresh MainStore from the same paths and confirm persistence across launches.
+        let reloaded = MainStore(
+            paths: paths,
+            enableGPU: false,
+            autoSyncSubtitles: false,
+            appearanceDefaults: defaultsSuite
+        )
+        #expect(Set(reloaded.manualGameDirectories) == [canonicalCN, canonicalGlobal])
+        reloaded.refreshGameDiscovery()
+        let manualDiscovered = reloaded.discoveredInstalls.filter(\.isManual)
+        let manualPaths = Set(manualDiscovered.map { CharlotteFileOps.canonicalURL(for: $0.gameDirectory).path })
+        #expect(manualPaths.contains(canonicalCN))
+        #expect(manualPaths.contains(canonicalGlobal))
+
+        // Removing CN persists only Global.
+        reloaded.removeManualGameDirectory(canonicalCN)
+        #expect(reloaded.manualGameDirectories == [canonicalGlobal])
+
+        let reloadedAfterRemove = MainStore(
+            paths: paths,
+            enableGPU: false,
+            autoSyncSubtitles: false,
+            appearanceDefaults: defaultsSuite
+        )
+        #expect(reloadedAfterRemove.manualGameDirectories == [canonicalGlobal])
+    }
+
+    @Test("MainStore syncs AppleLanguages and QueueItem matches localized status and key labels")
+    func localizedSearchAndAppleLanguagesSync() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("charlotte-loc-search-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = CharlottePaths(
+            dataDirectory: tempRoot.appendingPathComponent("data", isDirectory: true),
+            cacheDirectory: tempRoot.appendingPathComponent("cache", isDirectory: true)
+        )
+        let suiteName = "charlotte.loc.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = MainStore(
+            paths: paths,
+            localization: LocalizationStore(initialLocale: .enUS),
+            enableGPU: false,
+            autoSyncSubtitles: false,
+            appearanceDefaults: defaults
+        )
+
+        store.setLanguage(.zhCN)
+        #expect(defaults.stringArray(forKey: "AppleLanguages") == ["zh-Hans"])
+        store.setLanguage(.zhTW)
+        #expect(defaults.stringArray(forKey: "AppleLanguages") == ["zh-Hant"])
+        store.setLanguage(.jaJP)
+        #expect(defaults.stringArray(forKey: "AppleLanguages") == ["ja"])
+        store.setLanguage(.zhCN)
+
+        var item = QueueItem(url: tempRoot.appendingPathComponent("Cs_Test.usm"), sizeBytes: 100)
+        item.status = .notEncoded
+        item.keyState = .missing
+
+        #expect(item.matches(searchText: store.localization.gui("STATUS_NOT_ENCODED"), scope: .all, localization: store.localization))
+        #expect(item.matches(searchText: store.localization.gui("MAC_QUEUE_KEY_MISSING"), scope: .all, localization: store.localization))
+        #expect(item.matches(searchText: "not encoded", scope: .all, localization: store.localization))
+        #expect(item.matches(searchText: "missing", scope: .all, localization: store.localization))
+    }
+
+    @Test("MainWindowController validates toolbar items while running and keeps toggleInspector enabled")
+    func mainWindowControllerToolbarValidationAndInspectorReliability() throws {
+        let (store, root) = try makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let urls = try makeDummyUSMs(in: root.appendingPathComponent("usm"), names: ["Cs_ToolbarTest.usm"])
+        let added = store.addURLs(urls, autoProbe: false)
+
+        let mainWC = MainWindowController(store: store)
+        defer { mainWC.cleanupObservers() }
+
+        let window = try #require(mainWC.window)
+        let toolbar = try #require(window.toolbar)
+        let validator = try #require(mainWC as AnyObject as? any NSToolbarItemValidation)
+
+        let openFolderItem = try #require(
+            toolbar.items.first { $0.action == #selector(MainWindowController.openFolder(_:)) }
+        )
+        let addFilesItem = try #require(
+            toolbar.items.first { $0.action == #selector(MainWindowController.addFiles(_:)) }
+        )
+        let loadFromGameItem = try #require(
+            toolbar.items.first { $0.action == #selector(MainWindowController.loadFromGame(_:)) }
+        )
+        let toggleInspectorItem = try #require(
+            toolbar.items.first { $0.itemIdentifier == .toggleInspector }
+        )
+
+        // Idle: file/queue input toolbar buttons enabled.
+        #expect(validator.validateToolbarItem(openFolderItem) == true)
+        #expect(validator.validateToolbarItem(addFilesItem) == true)
+        #expect(validator.validateToolbarItem(loadFromGameItem) == true)
+
+        // Active batch: openFolder, addFiles, loadFromGame MUST be disabled even after validateVisibleItems().
+        store.beginJobRun(activity: .converting, targets: added)
+        toolbar.validateVisibleItems()
+        #expect(validator.validateToolbarItem(openFolderItem) == false)
+        #expect(validator.validateToolbarItem(addFilesItem) == false)
+        #expect(validator.validateToolbarItem(loadFromGameItem) == false)
+        #expect(openFolderItem.isEnabled == false)
+        #expect(addFilesItem.isEnabled == false)
+        #expect(loadFromGameItem.isEnabled == false)
+
+        // Inspector toggle MUST remain enabled even while running AND when firstResponder is NSWindow!
+        #expect(window.contentViewController === mainWC.mainSplitViewController)
+        window.makeFirstResponder(window)
+        toolbar.validateVisibleItems()
+        toggleInspectorItem.validate()
+        #expect(toggleInspectorItem.isEnabled == true)
+        #expect(validator.validateToolbarItem(toggleInspectorItem) == true)
+    }
+
+    @Test("SettingsWindowController builds 4 HIG tabs and live-reapplies localization across all tabs")
+    func settingsWindowControllerFourTabsAndLiveRelocalization() throws {
+        let (store, root) = try makeIsolatedStore(initialLocale: .enUS)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let settingsWC = SettingsWindowController(store: store)
+        defer { settingsWC.cleanupObservers() }
+
+        let tabVC = settingsWC.tabController
+        #expect(tabVC.tabViewItems.count == 4)
+
+        // Visit every tab so all 4 tab view hierarchies instantiate and lay out cleanly.
+        for tabIndex in 0..<4 {
+            tabVC.selectedTabViewItemIndex = tabIndex
+            tabVC.tabViewItems[tabIndex].viewController?.view.layoutSubtreeIfNeeded()
+        }
+
+        // Verify live locale switching updates window title and all 4 tab labels immediately.
+        for locale in [SupportedLocale.zhCN, .jaJP, .ruRU, .enUS] {
+            store.setLanguage(locale)
+            let loc = store.localization
+            #expect(settingsWC.window?.title == loc.gui("SETTINGS_TITLE"))
+            #expect(tabVC.tabViewItems[0].label == loc.gui("MAC_SETTINGS_TAB_GENERAL"))
+            #expect(tabVC.tabViewItems[1].label == loc.gui("MAC_SETTINGS_TAB_GAME_ASSETS"))
+            #expect(tabVC.tabViewItems[2].label == loc.gui("MAC_SETTINGS_TAB_OUTPUT_MKV"))
+            #expect(tabVC.tabViewItems[3].label == loc.gui("MAC_SETTINGS_TAB_VIDEO_ENCODING"))
+        }
+
+        // Exercise Video & Encoding dynamic visibility transitions (lossless -> libx265 -> VideoToolbox -> lossless).
+        tabVC.selectedTabViewItemIndex = 3
+        store.updateSettings {
+            $0.options.applyRestoration = true
+            $0.options.upscaleHeight = 1440
+            $0.options.encoderMode = .libx265
+        }
+        let x265Height = settingsWC.window?.contentRect(forFrameRect: settingsWC.window?.frame ?? .zero).height ?? 0
+
+        store.updateSettings {
+            $0.options.encoderMode = .videoToolboxFast
+        }
+        let vtHeight = settingsWC.window?.contentRect(forFrameRect: settingsWC.window?.frame ?? .zero).height ?? 0
+
+        // Collapsing Preset + x265 Parameters under VideoToolbox should shrink the Video tab cleanly.
+        #expect(vtHeight < x265Height)
+
+        settingsWC.flushPendingEdits()
+        #expect(store.settings.options.encoderMode == .videoToolboxFast)
+        #expect(store.settings.options.upscaleHeight == 1440)
     }
 }

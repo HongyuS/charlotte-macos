@@ -8,7 +8,7 @@ import Foundation
 
 /// Pure AppKit application delegate managing single-instance enforcement, Dock/Finder file opens,
 /// quit-while-running confirmation & deterministic engine teardown, menu bar localization,
-/// Settings, Release History, and the Standard macOS About panel.
+/// Settings, Release History, update checking, and the Standard macOS About panel.
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     public private(set) var store: MainStore!
@@ -19,6 +19,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var pendingOpenURLs: [URL] = []
     private var localeObserverID: UUID?
+    private var updateCheckTask: Task<Void, Never>?
+    private var startupUpdateTask: Task<Void, Never>?
     private var isTerminating = false
     private var didReplyTerminate = false
 
@@ -41,7 +43,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         self.store = appStore
         appStore.appearance.apply()
 
-        let menuBuilder = MainMenuBuilder(localization: appStore.localization)
+        let menuBuilder = MainMenuBuilder(localization: appStore.localization, appDelegate: self)
         menuBuilder.install()
         self.mainMenuBuilder = menuBuilder
 
@@ -72,6 +74,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             pendingOpenURLs.removeAll()
             appStore.addURLs(queued)
         }
+
+        // Honor "Check for updates on startup" silently (only alert if a newer macOS release exists).
+        if appStore.settings.checkForUpdatesOnStartup {
+            scheduleStartupUpdateCheck()
+        }
     }
 
     public func application(_ application: NSApplication, open urls: [URL]) {
@@ -90,6 +97,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let store, store.isBusy else {
+            cleanupBeforeTerminate()
             return .terminateNow
         }
         if isTerminating {
@@ -111,8 +119,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let replyOnce: @MainActor () -> Void = { [weak self] in
             guard let self, !self.didReplyTerminate else { return }
             self.didReplyTerminate = true
-            self.settingsWindowController?.cleanupObservers()
-            self.mainWindowController?.cleanupObservers()
+            self.cleanupBeforeTerminate()
             sender.reply(toApplicationShouldTerminate: true)
         }
 
@@ -122,6 +129,38 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         return .terminateLater
+    }
+
+    private func cleanupBeforeTerminate() {
+        updateCheckTask?.cancel()
+        updateCheckTask = nil
+        startupUpdateTask?.cancel()
+        startupUpdateTask = nil
+        if let localeObserverID, let store {
+            store.removeObserver(localeObserverID)
+            self.localeObserverID = nil
+        }
+        releaseHistoryWindowController?.cleanupObservers()
+        settingsWindowController?.cleanupObservers()
+        mainWindowController?.cleanupObservers()
+    }
+
+    // MARK: - App-Global Menu Actions
+
+    @objc public func showAbout(_ sender: Any?) {
+        showAboutPanel()
+    }
+
+    @objc public func checkForUpdates(_ sender: Any?) {
+        checkForUpdatesNow()
+    }
+
+    @objc public func showReleaseHistory(_ sender: Any?) {
+        showReleaseHistoryWindow()
+    }
+
+    @objc public func openSettings(_ sender: Any?) {
+        showSettingsWindow()
     }
 
     // MARK: - Auxiliary Windows & Panels
@@ -137,7 +176,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public func showReleaseHistoryWindow() {
         guard let store else { return }
         if releaseHistoryWindowController == nil {
-            releaseHistoryWindowController = ReleaseHistoryWindowController(localization: store.localization)
+            releaseHistoryWindowController = ReleaseHistoryWindowController(store: store)
         }
         releaseHistoryWindowController?.presentAndRefresh()
     }
@@ -145,34 +184,42 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public func showAboutPanel() {
         guard let store else { return }
         let loc = store.localization
+        let shortVersion = UpdateChecker.currentAppVersion()
+        let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+
         let credits = NSMutableAttributedString()
         let baseAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 11.5),
             .foregroundColor: NSColor.secondaryLabelColor,
         ]
+
         credits.append(NSAttributedString(string: "\(loc.gui("ABOUT_BLURB"))\n\n", attributes: baseAttrs))
         credits.append(NSAttributedString(
-            string: "Native macOS 27 Apple Silicon port of The-Steambird/charlotte (v\(CharlotteVersion.current)) & MonsieurVerite.\n",
+            string: "\(loc.gui("MAC_ABOUT_PORT_SUMMARY", values: ["version": shortVersion]))\n",
             attributes: baseAttrs
         ))
         credits.append(NSAttributedString(
-            string: "Licensed under GNU General Public License v3.0 (GPL-3.0-only).\n\n",
+            string: "\(loc.gui("MAC_ABOUT_LICENSE"))\n\n",
             attributes: baseAttrs
         ))
 
-        if let repoURL = URL(string: "https://github.com/The-Steambird/charlotte") {
+        credits.append(NSAttributedString(
+            string: "\(loc.gui("MAC_ABOUT_REPO_MACOS"))\n",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11.5),
+                .link: UpdateChecker.repositoryURL,
+            ]
+        ))
+
+        if let upstreamURL = URL(string: "https://github.com/The-Steambird/charlotte") {
             credits.append(NSAttributedString(
-                string: "Upstream: The-Steambird/charlotte\n",
+                string: "\(loc.gui("MAC_ABOUT_REPO_UPSTREAM"))\n",
                 attributes: [
                     .font: NSFont.systemFont(ofSize: 11.5),
-                    .link: repoURL,
+                    .link: upstreamURL,
                 ]
             ))
         }
-
-        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? CharlotteVersion.current
-        let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
 
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: "Charlotte",
@@ -183,15 +230,134 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func checkForUpdatesNow() {
-        showReleaseHistoryWindow()
+        guard let store else { return }
+        updateCheckTask?.cancel()
+        store.appendLog(level: .info, message: store.localization.gui("MAC_UPDATE_CHECKING"))
+
+        updateCheckTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await UpdateChecker.checkForUpdates()
+            guard !Task.isCancelled else { return }
+            self.updateCheckTask = nil
+            self.handleUpdateCheckResult(result, interactive: true)
+        }
+    }
+
+    private func scheduleStartupUpdateCheck() {
+        startupUpdateTask?.cancel()
+        startupUpdateTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await UpdateChecker.checkForUpdates()
+            guard !Task.isCancelled else { return }
+            self.startupUpdateTask = nil
+            self.handleUpdateCheckResult(result, interactive: false)
+        }
+    }
+
+    private func handleUpdateCheckResult(_ result: UpdateCheckResult, interactive: Bool) {
+        guard let store else { return }
+        let loc = store.localization
+
+        switch result {
+        case .updateAvailable(let latest, let currentVersion):
+            store.appendLog(
+                level: .info,
+                message: loc.gui("UPDATE_AVAILABLE_LOG", values: [
+                    "latest": latest.tagName,
+                    "current": currentVersion,
+                ])
+            )
+            presentUpdateAvailableAlert(latest: latest, currentVersion: currentVersion)
+
+        case .upToDate(let currentVersion):
+            guard interactive else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = loc.gui("MAC_UPDATE_UP_TO_DATE_TITLE")
+            alert.informativeText = loc.gui("MAC_UPDATE_UP_TO_DATE_BODY", values: [
+                "version": currentVersion,
+            ])
+            alert.addButton(withTitle: loc.gui("OK"))
+            presentAlert(alert)
+
+        case .noPublishedReleases:
+            guard interactive else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = loc.gui("MAC_UPDATE_UP_TO_DATE_TITLE")
+            alert.informativeText = loc.gui("MAC_UPDATE_NO_RELEASES_BODY")
+            alert.addButton(withTitle: loc.gui("OK"))
+            presentAlert(alert)
+
+        case .failed(let message):
+            store.appendLog(
+                level: .warning,
+                message: loc.gui("UPDATE_CHECK_FAILED_LOG", values: ["reason": message])
+            )
+            guard interactive else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = loc.gui("MAC_UPDATE_CHECK_FAILED_TITLE")
+            alert.informativeText = message
+            alert.addButton(withTitle: loc.gui("OK"))
+            presentAlert(alert)
+        }
+    }
+
+    private func presentUpdateAvailableAlert(latest: GitHubRelease, currentVersion: String) {
+        guard let store else { return }
+        let loc = store.localization
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = loc.gui("MAC_UPDATE_AVAILABLE_TITLE", values: [
+            "version": latest.tagName,
+        ])
+        alert.informativeText = loc.gui("MAC_UPDATE_AVAILABLE_CURRENT", values: [
+            "current": currentVersion,
+        ])
+        alert.addButton(withTitle: loc.gui("MAC_UPDATE_VIEW_ON_GITHUB"))
+        alert.addButton(withTitle: loc.gui("MAC_UPDATE_OPEN_HISTORY"))
+        alert.addButton(withTitle: loc.gui("LATER"))
+
+        let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            switch response {
+            case .alertFirstButtonReturn:
+                let destination = ReleaseNotesFormatter.sanitizedExternalURL(from: latest.htmlURL)
+                    ?? UpdateChecker.releasesPageURL
+                NSWorkspace.shared.open(destination)
+            case .alertSecondButtonReturn:
+                self?.showReleaseHistoryWindow()
+            default:
+                break
+            }
+        }
+
+        presentAlert(alert, completion: handleResponse)
+    }
+
+    private func presentAlert(
+        _ alert: NSAlert,
+        completion: (@MainActor (NSApplication.ModalResponse) -> Void)? = nil
+    ) {
+        let hostWindow = [NSApp.keyWindow, mainWindowController?.window]
+            .compactMap { $0 }
+            .first { $0.isVisible && $0.attachedSheet == nil }
+        if let hostWindow {
+            alert.beginSheetModal(for: hostWindow) { response in
+                Task { @MainActor in
+                    completion?(response)
+                }
+            }
+        } else {
+            let response = alert.runModal()
+            completion?(response)
+        }
     }
 
     // MARK: - Help Menu Links
 
     @objc public func openGitHubRepository(_ sender: Any?) {
-        if let url = URL(string: "https://github.com/HongyuS/charlotte-macos") {
-            NSWorkspace.shared.open(url)
-        }
+        NSWorkspace.shared.open(UpdateChecker.repositoryURL)
     }
 
     @objc public func openIssueTracker(_ sender: Any?) {

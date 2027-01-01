@@ -6,6 +6,8 @@ import Foundation
 /// Persisted application preferences stored at `~/Library/Application Support/Charlotte/settings.json`.
 public struct CharlotteSettings: Sendable, Equatable, Codable {
     public var sourceDirectories: [String]
+    /// User-added Genshin Impact game directories persisted across launches.
+    public var manualGameDirectories: [String]
     public var outputDirectory: String
     public var checkForUpdatesOnStartup: Bool
     public var warnAboutMissingFonts: Bool
@@ -27,6 +29,7 @@ public struct CharlotteSettings: Sendable, Equatable, Codable {
 
     public init(
         sourceDirectories: [String] = [],
+        manualGameDirectories: [String] = [],
         outputDirectory: String = CharlotteSettings.defaultOutputDirectory(),
         checkForUpdatesOnStartup: Bool = true,
         warnAboutMissingFonts: Bool = true,
@@ -36,6 +39,7 @@ public struct CharlotteSettings: Sendable, Equatable, Codable {
         encodeDefaults: String? = RunOptions.encodeDefaultsFingerprint
     ) {
         self.sourceDirectories = sourceDirectories
+        self.manualGameDirectories = manualGameDirectories
         self.outputDirectory = outputDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? Self.defaultOutputDirectory()
             : outputDirectory
@@ -68,6 +72,7 @@ public struct CharlotteSettings: Sendable, Equatable, Codable {
     private enum CodingKeys: String, CodingKey {
         case sourceDirectories
         case sourceDirectory // Legacy read-only migration key; never encoded.
+        case manualGameDirectories
         case outputDirectory
         case checkForUpdatesOnStartup
         case warnAboutMissingFonts
@@ -89,6 +94,8 @@ public struct CharlotteSettings: Sendable, Equatable, Codable {
         } else {
             sourceDirectories = []
         }
+
+        let manualGameDirectories = (try? container.decodeIfPresent([String].self, forKey: .manualGameDirectories)) ?? []
 
         let rawOutput = try? container.decodeIfPresent(String.self, forKey: .outputDirectory)
         let outputDirectory: String
@@ -115,6 +122,7 @@ public struct CharlotteSettings: Sendable, Equatable, Codable {
         let encodeDefaults = try? container.decodeIfPresent(String.self, forKey: .encodeDefaults)
 
         self.sourceDirectories = sourceDirectories
+        self.manualGameDirectories = manualGameDirectories
         self.outputDirectory = outputDirectory
         self.checkForUpdatesOnStartup = checkForUpdates
         self.warnAboutMissingFonts = warnFonts
@@ -127,6 +135,7 @@ public struct CharlotteSettings: Sendable, Equatable, Codable {
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(sourceDirectories, forKey: .sourceDirectories)
+        try container.encode(manualGameDirectories, forKey: .manualGameDirectories)
         try container.encode(outputDirectory, forKey: .outputDirectory)
         try container.encode(checkForUpdatesOnStartup, forKey: .checkForUpdatesOnStartup)
         try container.encode(warnAboutMissingFonts, forKey: .warnAboutMissingFonts)

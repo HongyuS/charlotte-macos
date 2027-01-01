@@ -22,12 +22,13 @@ public enum AlertPresenters {
         alert.messageText = loc.gui("FONTS_MISSING_TITLE")
 
         let missingNames = missingFonts.map(\.fileName).sorted().joined(separator: ", ")
+        let missingLine = loc.gui("MAC_ALERT_MISSING_FONTS_LIST", values: ["fonts": missingNames])
         let sourceHint = "<GameFolder>/GenshinImpact_Data/StreamingAssets/MiHoYoSDKRes/HttpServerResources/font"
         let detail = loc.gui("FONTS_MISSING_DETAIL", values: [
             "source": sourceHint,
             "target": store.paths.fontsDirectory.path,
         ])
-        alert.informativeText = "\(loc.gui("FONTS_MISSING_MESSAGE"))\n\nMissing: \(missingNames)\n\(detail)"
+        alert.informativeText = "\(loc.gui("FONTS_MISSING_MESSAGE"))\n\n\(missingLine)\n\(detail)"
         alert.showsSuppressionButton = true
         alert.suppressionButton?.title = loc.gui("DONT_SHOW_AGAIN")
         alert.addButton(withTitle: loc.gui("CONTINUE"))
@@ -73,7 +74,7 @@ public enum AlertPresenters {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = localization.gui("RESET_TO_DEFAULTS")
-        alert.informativeText = "Reset all output, audio, subtitle, video, x265, and language settings to their default values?"
+        alert.informativeText = localization.gui("MAC_ALERT_RESET_DEFAULTS_BODY")
         let resetBtn = alert.addButton(withTitle: localization.gui("RESET_TO_DEFAULTS"))
         resetBtn.hasDestructiveAction = true
         alert.addButton(withTitle: localization.gui("CANCEL"))
@@ -85,5 +86,25 @@ public enum AlertPresenters {
                 }
             }
         }
+    }
+
+    /// Presents a warning sheet naming any selected folder(s) lacking `GenshinImpact_Data` or `YuanShen_Data`.
+    public static func presentInvalidGameFoldersAlert(
+        on window: NSWindow,
+        invalidURLs: [URL],
+        localization: LocalizationStore
+    ) {
+        guard !invalidURLs.isEmpty else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = localization.gui("MAC_GAME_INVALID_FOLDER_TITLE")
+        let lines = invalidURLs.map { url in
+            localization.gui("MAC_GAME_INVALID_FOLDER_BODY", values: [
+                "name": url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent,
+            ])
+        }
+        alert.informativeText = lines.joined(separator: "\n")
+        alert.addButton(withTitle: localization.gui("OK"))
+        alert.beginSheetModal(for: window) { _ in }
     }
 }

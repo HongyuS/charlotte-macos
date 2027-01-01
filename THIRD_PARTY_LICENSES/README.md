@@ -14,7 +14,7 @@ This document records upstream attributions, GPL-3.0 compatibility elections, th
 
 | Project | Upstream Repository | License | Scope |
 |---|---|---|---|
-| **Charlotte** | [`The-Steambird/charlotte`](https://github.com/The-Steambird/charlotte) | `GPL-3.0-only` | Cutscene demux/decryption, HCA audio handling, subtitle styling, animated name-card rendering, video restoration pipeline, and localization strings |
+| **Charlotte** | [`The-Steambird/charlotte`](https://github.com/The-Steambird/charlotte) | `GPL-3.0-only` | Cutscene demux/decryption, HCA audio handling, subtitle styling, animated name-card rendering, video restoration pipeline, localization strings, and Monsieur Verite app icon artwork (`lunarmint`) |
 | **MonsieurVerite** | [`The-Steambird/MonsieurVerite`](https://github.com/The-Steambird/MonsieurVerite) | `GPL-3.0-only` | Desktop queue workflow, run options semantics, and UI localization strings |
 
 All files ported or adapted from upstream preserve upstream attributions and record modifications under GPL-3.0.
@@ -29,6 +29,7 @@ Every dependency linked into or distributed alongside `charlotte-macos` has been
 
 | Component | License | Usage in `charlotte-macos` | Required Notices & Notes |
 |---|---|---|---|
+| **Monsieur Verite Icon Artwork (`App/Resources/AppIcon.icon/`)** | `GPL-3.0-only` | Native macOS 27 Liquid Glass app icon adapted from upstream `docs/imgs/logo.png` | Original stylized illustration by `lunarmint` in [`The-Steambird/charlotte`](https://github.com/The-Steambird/charlotte) (`a0be002`). Not an extracted game asset; preserved under `GPL-3.0-only` with upstream attribution. |
 | **ArtCNN (`ArtCNN_R8F64.onnx`)** | `MIT` | Optional 2× super-resolution weights loaded natively via Metal + `MPSGraph` | Copyright © 2024 João Chrisóstomo ([`Artoriuz/ArtCNN`](https://github.com/Artoriuz/ArtCNN)). Contains zero game IP; retain verbatim MIT license notice when bundled. |
 | **Sparkle 2** | `MIT` (+ bundled external notices) | AppKit software update framework (direct Developer ID distribution) | Retain full Sparkle `LICENSE`, including embedded notices for `bsdiff` (`BSD-2-Clause`), `sais-lite` (`MIT`), and `ed25519` (`Zlib` / Public Domain). |
 | **swift-markdown** | `Apache-2.0` (+ `cmark-gfm` notices) | Release history & changelog Markdown rendering | Retain `Apache-2.0` license text, propagate `NOTICE`, and preserve `cmark-gfm` (`BSD-2-Clause` / `MIT`) notices. |
