@@ -32,7 +32,7 @@ jobs:
           test -f THIRD_PARTY_LICENSES/README.md
           test -f Config/NativeDeps.env
           test -x Scripts/fetch-native-deps.sh
-          if [[ -f App/Resources/Models/ArtCNN_R8F64.onnx ]]; then
+          if [[ -f App/Resources/Models/ArtCNN_R8F64.onnx || -f App/Resources/Models/ArtCNN_R16F96.onnx || -f App/Resources/Models/ArtCNN_R8F64_Chroma.onnx ]]; then
             test -f App/Resources/Models/ArtCNN_LICENSE.txt
           fi
 
@@ -89,7 +89,11 @@ jobs:
           tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
           errors = []
 
-          allowed_onnx = {"App/Resources/Models/ArtCNN_R8F64.onnx"}
+          allowed_onnx = {
+              "App/Resources/Models/ArtCNN_R8F64.onnx",
+              "App/Resources/Models/ArtCNN_R16F96.onnx",
+              "App/Resources/Models/ArtCNN_R8F64_Chroma.onnx",
+          }
           forbidden_path_patterns = [
               (r"(^|/)cards/data/", "Proprietary game name-card assets must not be committed"),
               (r"(^|/)capture/secrets/", "Game protocol capture secrets must not be committed"),
@@ -111,7 +115,7 @@ jobs:
                   if re.search(pat, rel):
                       errors.append(f"{rel}: {reason}")
               if rel.endswith(".onnx") and rel not in allowed_onnx:
-                  errors.append(f"{rel}: only MIT-licensed App/Resources/Models/ArtCNN_R8F64.onnx may be committed")
+                  errors.append(f"{rel}: only MIT-licensed ArtCNN models ({', '.join(sorted(allowed_onnx))}) may be committed")
               path = pathlib.Path(rel)
               if not path.is_file():
                   continue
