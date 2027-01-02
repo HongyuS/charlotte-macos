@@ -19,7 +19,29 @@ resolve_signing_identity() {
     local cfg parsed
     for cfg in "${ROOT_DIR}/Config/LocalSigning.xcconfig" "${ROOT_DIR}/LocalSigning.xcconfig"; do
         if [[ -f "${cfg}" ]]; then
-            parsed="$(awk -F= '/^[[:space:]]*CODE_SIGN_IDENTITY[[:space:]]*=/{val=$2; sub(/^[[:space:]]+/, "", val); sub(/[[:space:]]+$/, "", val); gsub(/^"|"$/, "", val); print val}' "${cfg}" | tail -n 1)"
+            parsed="$(awk -v config="${CONFIGURATION}" '
+                {
+                    line = $0
+                    sub(/\/\/.*$/, "", line)
+                    if (line ~ "^[[:space:]]*CODE_SIGN_IDENTITY\\[config=" config "\\][[:space:]]*=") {
+                        sub("^[[:space:]]*CODE_SIGN_IDENTITY\\[config=" config "\\][[:space:]]*=[[:space:]]*", "", line)
+                        sub(/[[:space:]]+$/, "", line)
+                        gsub(/^"|"$/, "", line)
+                        matched = line
+                        next
+                    }
+                    if (line ~ "^[[:space:]]*CODE_SIGN_IDENTITY[[:space:]]*=") {
+                        sub(/^[[:space:]]*CODE_SIGN_IDENTITY[[:space:]]*=[[:space:]]*/, "", line)
+                        sub(/[[:space:]]+$/, "", line)
+                        gsub(/^"|"$/, "", line)
+                        fallback = line
+                    }
+                }
+                END {
+                    if (matched != "") print matched;
+                    else if (fallback != "") print fallback;
+                }
+            ' "${cfg}")"
             if [[ -n "${parsed}" && "${parsed}" != *"YOUR_APPLE_TEAM_ID"* ]]; then
                 printf '%s' "${parsed}"
                 return 0
@@ -177,6 +199,7 @@ codesign \
 
 codesign --verify --deep --strict --verbose=2 "${APP_OUT}"
 
+touch "${APP_OUT}"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 if [[ -x "${LSREGISTER}" ]]; then
     "${LSREGISTER}" -f "${APP_OUT}" >/dev/null 2>&1 || true

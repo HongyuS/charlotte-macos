@@ -23,6 +23,10 @@ settings:
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_LANGUAGE: en
     DEAD_CODE_STRIPPING: YES
+  configs:
+    Release:
+      ONLY_ACTIVE_ARCH: NO
+      CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
 
 packages:
   CharlotteMedia:
@@ -46,6 +50,16 @@ targets:
       - path: App/Resources/Assets.xcassets
         buildPhase: resources
       - path: App/Resources/Models/ArtCNN_R8F64.onnx
+        buildPhase:
+          copyFiles:
+            destination: resources
+            subpath: Models
+      - path: App/Resources/Models/ArtCNN_R16F96.onnx
+        buildPhase:
+          copyFiles:
+            destination: resources
+            subpath: Models
+      - path: App/Resources/Models/ArtCNN_R8F64_Chroma.onnx
         buildPhase:
           copyFiles:
             destination: resources
@@ -81,7 +95,7 @@ targets:
           - "$(inherited)"
           - "@executable_path/../Frameworks"
     postBuildScripts:
-      - name: Embed Bundled FFmpeg and Licenses
+      - name: Embed Bundled FFmpeg, CLI Helper, and Licenses
         basedOnDependencyAnalysis: false
         script: |
           set -euo pipefail
@@ -98,16 +112,73 @@ targets:
             cp -R "${SRCROOT}/.build/tools/licenses" "${LIC_DIR}/native-deps"
           fi
 
+          SIGN_ID="${EXPANDED_CODE_SIGN_IDENTITY:-${CODE_SIGN_IDENTITY:--}}"
+          TS_FLAG="--timestamp"
+          if [[ -z "${SIGN_ID}" || "${SIGN_ID}" == "-" ]]; then
+            SIGN_ID="-"
+            TS_FLAG="--timestamp=none"
+          fi
+
           FFMPEG_SRC="${SRCROOT}/.build/tools/ffmpeg"
           if [[ -x "${FFMPEG_SRC}" ]]; then
             FFMPEG_DST_DIR="${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}/CharlotteEngine/bin"
             mkdir -p "${FFMPEG_DST_DIR}"
             cp -f "${FFMPEG_SRC}" "${FFMPEG_DST_DIR}/ffmpeg"
             chmod 0755 "${FFMPEG_DST_DIR}/ffmpeg"
-            SIGN_ID="${EXPANDED_CODE_SIGN_IDENTITY:-${CODE_SIGN_IDENTITY:--}}"
-            if [[ -n "${SIGN_ID}" ]]; then
-              codesign --force --options runtime --timestamp=none --sign "${SIGN_ID}" "${FFMPEG_DST_DIR}/ffmpeg" || true
+            codesign --force --options runtime "${TS_FLAG}" --sign "${SIGN_ID}" "${FFMPEG_DST_DIR}/ffmpeg"
+          elif [[ "${ACTION:-}" == "install" ]]; then
+            echo "error: Bundled ffmpeg missing at ${FFMPEG_SRC}. Run Scripts/fetch-native-deps.sh before archiving." >&2
+            exit 1
+          fi
+
+          CLI_SRC=""
+          if [[ "${CONFIGURATION:-Debug}" == "Release" ]]; then
+            CLI_CANDIDATES=(
+              "${SRCROOT}/Packages/CharlotteEngine/.build/out/Products/Release/charlotte-cli"
+              "${SRCROOT}/Packages/CharlotteEngine/.build/arm64-apple-macosx/release/charlotte-cli"
+            )
+          else
+            CLI_CANDIDATES=(
+              "${SRCROOT}/Packages/CharlotteEngine/.build/out/Products/Debug/charlotte-cli"
+              "${SRCROOT}/Packages/CharlotteEngine/.build/arm64-apple-macosx/debug/charlotte-cli"
+              "${SRCROOT}/Packages/CharlotteEngine/.build/out/Products/Release/charlotte-cli"
+              "${SRCROOT}/Packages/CharlotteEngine/.build/arm64-apple-macosx/release/charlotte-cli"
+            )
+          fi
+          for candidate in "${CLI_CANDIDATES[@]}"; do
+            if [[ -x "${candidate}" ]]; then
+              CLI_SRC="${candidate}"
+              break
             fi
+          done
+          if [[ -n "${CLI_SRC}" ]]; then
+            if [[ "${ACTION:-}" == "install" ]]; then
+              CLI_VER_RAW="$("${CLI_SRC}" --version | tr -d '\r\n')"
+              CLI_VER_NUM="$(printf '%s' "${CLI_VER_RAW}" | sed -E 's/^Charlotte[[:space:]]+([0-9]+(\.[0-9]+)+)\.?$/\1/')"
+              if [[ -n "${MARKETING_VERSION:-}" && "${CLI_VER_NUM}" != "${MARKETING_VERSION}" ]]; then
+                echo "error: Embedded charlotte-cli version (${CLI_VER_RAW}) does not match MARKETING_VERSION (${MARKETING_VERSION}). Rebuild via: swift build --package-path Packages/CharlotteEngine -c release --product charlotte-cli --arch arm64" >&2
+                exit 1
+              fi
+              STALE_SRC="$(find \
+                "${SRCROOT}/Packages/CharlotteEngine/Sources" \
+                "${SRCROOT}/Packages/CharlotteGPU/Sources" \
+                "${SRCROOT}/Packages/CharlotteMedia/Sources" \
+                "${SRCROOT}/Packages/CharlotteResources/Sources" \
+                "${SRCROOT}/Rust/charlotte-cards/src" \
+                -type f -newer "${CLI_SRC}" -print -quit 2>/dev/null || true)"
+              if [[ -n "${STALE_SRC}" ]]; then
+                echo "error: Built charlotte-cli (${CLI_SRC}) is older than modified source (${STALE_SRC}). Rebuild via: swift build --package-path Packages/CharlotteEngine -c release --product charlotte-cli --arch arm64 (or run Scripts/archive-notarize.sh)." >&2
+                exit 1
+              fi
+            fi
+            HELPERS_DIR="${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/Helpers"
+            mkdir -p "${HELPERS_DIR}"
+            cp -f "${CLI_SRC}" "${HELPERS_DIR}/charlotte-cli"
+            chmod 0755 "${HELPERS_DIR}/charlotte-cli"
+            codesign --force --options runtime "${TS_FLAG}" --sign "${SIGN_ID}" "${HELPERS_DIR}/charlotte-cli"
+          elif [[ "${ACTION:-}" == "install" ]]; then
+            echo "error: Built charlotte-cli missing. Run swift build --package-path Packages/CharlotteEngine -c release --product charlotte-cli --arch arm64 before archiving." >&2
+            exit 1
           fi
 
   CharlotteAppTests:

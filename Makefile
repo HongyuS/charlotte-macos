@@ -3,18 +3,19 @@ CONFIGURATION ?= Debug
 APP_BUNDLE := .build/app/Charlotte.app
 RUST_CRATE := Rust/charlotte-cards
 
-.PHONY: help fetch-deps rust generate build test app verify clean
+.PHONY: help fetch-deps rust generate build test app archive-notarize verify clean
 
 help:
 	@echo "Charlotte for macOS build targets (macOS 27.0+ arm64):"
-	@echo "  make fetch-deps   Download and SHA-256 verify static arm64 ffmpeg & HarfBuzzSubset.xcframework"
-	@echo "  make rust         Build release static arm64 libcharlotte_cards.a"
-	@echo "  make generate     Generate Charlotte.xcodeproj from project.yml via XcodeGen"
-	@echo "  make build        Build Charlotte.app and charlotte-cli (CONFIGURATION=Debug|Release)"
-	@echo "  make test         Run Swift Testing suites across all packages and CharlotteAppTests"
-	@echo "  make app          Build, embed helpers, and Hardened-Runtime sign .build/app/Charlotte.app"
-	@echo "  make verify       Run strict bundle self-containment & codesign checks on Charlotte.app"
-	@echo "  make clean        Remove build outputs and generated Charlotte.xcodeproj"
+	@echo "  make fetch-deps        Download and SHA-256 verify static arm64 ffmpeg & HarfBuzzSubset.xcframework"
+	@echo "  make rust              Build release static arm64 libcharlotte_cards.a"
+	@echo "  make generate          Generate Charlotte.xcodeproj from project.yml via XcodeGen"
+	@echo "  make build             Build Charlotte.app and charlotte-cli (CONFIGURATION=Debug|Release)"
+	@echo "  make test              Run Swift Testing suites across all packages and CharlotteAppTests"
+	@echo "  make app               Build, embed helpers, and Hardened-Runtime sign .build/app/Charlotte.app"
+	@echo "  make archive-notarize  Archive with Developer ID, notarize via Xcode pipeline, export, and install into Organizer"
+	@echo "  make verify            Run strict bundle self-containment & codesign checks on Charlotte.app"
+	@echo "  make clean             Remove build outputs and generated Charlotte.xcodeproj"
 
 fetch-deps:
 	@./Scripts/fetch-native-deps.sh
@@ -47,6 +48,9 @@ build: rust generate
 
 app:
 	@CONFIGURATION="$(CONFIGURATION)" ./Scripts/build-app.sh
+
+archive-notarize:
+	@./Scripts/archive-notarize.sh
 
 verify:
 	@./Scripts/verify-bundle.sh "$(APP_BUNDLE)"
