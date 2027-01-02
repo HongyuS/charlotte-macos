@@ -153,7 +153,7 @@ public final class MonospaceTextCellView: NSTableCellView {
     private let label: NSTextField = {
         let tf = NSTextField(labelWithString: "")
         tf.translatesAutoresizingMaskIntoConstraints = false
-        tf.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        tf.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
         tf.textColor = .secondaryLabelColor
         tf.lineBreakMode = .byTruncatingTail
         tf.maximumNumberOfLines = 1
@@ -167,7 +167,7 @@ public final class MonospaceTextCellView: NSTableCellView {
         addSubview(label)
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
@@ -195,7 +195,7 @@ public final class KeyCellView: NSTableCellView {
     private let iconView: NSImageView = {
         let iv = NSImageView()
         iv.translatesAutoresizingMaskIntoConstraints = false
-        iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
+        iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
         iv.setContentHuggingPriority(.required, for: .horizontal)
         return iv
     }()
@@ -203,18 +203,25 @@ public final class KeyCellView: NSTableCellView {
     private let label: NSTextField = {
         let tf = NSTextField(labelWithString: "")
         tf.translatesAutoresizingMaskIntoConstraints = false
-        tf.font = .systemFont(ofSize: 11.5, weight: .medium)
+        tf.font = .systemFont(ofSize: 12, weight: .medium)
         tf.lineBreakMode = .byTruncatingTail
         return tf
     }()
 
-    private let pillView: NSView = {
-        let view = NSView()
-        view.translatesAutoresizingMaskIntoConstraints = false
-        view.wantsLayer = true
-        view.layer?.cornerRadius = 9
-        return view
+    private let pillView: NSBox = {
+        let box = NSBox()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.boxType = .custom
+        box.borderType = .noBorder
+        box.borderWidth = 0
+        box.cornerRadius = 10
+        box.fillColor = .clear
+        box.contentViewMargins = .zero
+        return box
     }()
+
+    private var stackLeadingConstraint: NSLayoutConstraint?
+    private var stackTrailingConstraint: NSLayoutConstraint?
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -223,14 +230,22 @@ public final class KeyCellView: NSTableCellView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .horizontal
         stack.alignment = .centerY
-        stack.spacing = 4
-        pillView.addSubview(stack)
+        stack.spacing = 5
+        pillView.contentView?.addSubview(stack)
         addSubview(pillView)
+        if let pillContent = pillView.contentView {
+            let leading = stack.leadingAnchor.constraint(equalTo: pillContent.leadingAnchor, constant: 0)
+            let trailing = stack.trailingAnchor.constraint(equalTo: pillContent.trailingAnchor, constant: 0)
+            stackLeadingConstraint = leading
+            stackTrailingConstraint = trailing
+            NSLayoutConstraint.activate([
+                leading,
+                trailing,
+                stack.topAnchor.constraint(equalTo: pillContent.topAnchor, constant: 3),
+                stack.bottomAnchor.constraint(equalTo: pillContent.bottomAnchor, constant: -3),
+            ])
+        }
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: pillView.leadingAnchor, constant: 6),
-            stack.trailingAnchor.constraint(equalTo: pillView.trailingAnchor, constant: -6),
-            stack.topAnchor.constraint(equalTo: pillView.topAnchor, constant: 2),
-            stack.bottomAnchor.constraint(equalTo: pillView.bottomAnchor, constant: -2),
             pillView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
             pillView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -2),
             pillView.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -261,7 +276,9 @@ public final class KeyCellView: NSTableCellView {
             toolTip = nil
         case .present:
             pillView.isHidden = false
-            pillView.layer?.backgroundColor = NSColor.clear.cgColor
+            pillView.fillColor = .clear
+            stackLeadingConstraint?.constant = 0
+            stackTrailingConstraint?.constant = 0
             iconView.isHidden = false
             iconView.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)
             iconView.contentTintColor = CharlotteTheme.success
@@ -270,7 +287,9 @@ public final class KeyCellView: NSTableCellView {
             toolTip = localization.gui("KEY_PRESENT_TIP")
         case .missing:
             pillView.isHidden = false
-            pillView.layer?.backgroundColor = NSColor.clear.cgColor
+            pillView.fillColor = .clear
+            stackLeadingConstraint?.constant = 0
+            stackTrailingConstraint?.constant = 0
             iconView.isHidden = false
             iconView.image = NSImage(systemSymbolName: "key.slash", accessibilityDescription: nil)
             iconView.contentTintColor = .tertiaryLabelColor
@@ -279,7 +298,9 @@ public final class KeyCellView: NSTableCellView {
             toolTip = localization.gui("KEY_MISSING_TIP")
         case .recovered:
             pillView.isHidden = false
-            pillView.layer?.backgroundColor = CharlotteTheme.pillBackground(for: CharlotteTheme.accent).cgColor
+            pillView.fillColor = CharlotteTheme.pillBackground(for: CharlotteTheme.accent)
+            stackLeadingConstraint?.constant = 7
+            stackTrailingConstraint?.constant = -7
             iconView.isHidden = false
             iconView.image = NSImage(systemSymbolName: "key.fill", accessibilityDescription: nil)
             iconView.contentTintColor = CharlotteTheme.accent
@@ -308,7 +329,7 @@ public final class SubtitlesCellView: NSTableCellView {
     private let iconView: NSImageView = {
         let iv = NSImageView()
         iv.translatesAutoresizingMaskIntoConstraints = false
-        iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
+        iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
         iv.setContentHuggingPriority(.required, for: .horizontal)
         return iv
     }()
@@ -316,7 +337,7 @@ public final class SubtitlesCellView: NSTableCellView {
     private let label: NSTextField = {
         let tf = NSTextField(labelWithString: "")
         tf.translatesAutoresizingMaskIntoConstraints = false
-        tf.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        tf.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
         return tf
     }()
 
@@ -329,7 +350,7 @@ public final class SubtitlesCellView: NSTableCellView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .horizontal
         stack.alignment = .centerY
-        stack.spacing = 4
+        stack.spacing = 5
         addSubview(stack)
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
@@ -374,27 +395,36 @@ public final class SubtitlesCellView: NSTableCellView {
 public final class StatusCellView: NSTableCellView {
     public static let identifier = NSUserInterfaceItemIdentifier("QueueStatusCell")
 
-    private let pillView: NSView = {
-        let view = NSView()
-        view.translatesAutoresizingMaskIntoConstraints = false
-        view.wantsLayer = true
-        view.layer?.cornerRadius = 9
-        return view
+    private let pillView: NSBox = {
+        let box = NSBox()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.boxType = .custom
+        box.borderType = .noBorder
+        box.borderWidth = 0
+        box.cornerRadius = 10
+        box.fillColor = .clear
+        box.contentViewMargins = .zero
+        return box
     }()
 
-    private let pulseDot: NSView = {
-        let view = NSView()
-        view.translatesAutoresizingMaskIntoConstraints = false
-        view.wantsLayer = true
-        view.layer?.cornerRadius = 3
-        view.isHidden = true
-        return view
+    private let pulseDot: NSBox = {
+        let box = NSBox()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.boxType = .custom
+        box.borderType = .noBorder
+        box.borderWidth = 0
+        box.cornerRadius = 3
+        box.fillColor = .clear
+        box.contentViewMargins = .zero
+        box.wantsLayer = true
+        box.isHidden = true
+        return box
     }()
 
     private let iconView: NSImageView = {
         let iv = NSImageView()
         iv.translatesAutoresizingMaskIntoConstraints = false
-        iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
         iv.setContentHuggingPriority(.required, for: .horizontal)
         iv.isHidden = true
         return iv
@@ -403,7 +433,7 @@ public final class StatusCellView: NSTableCellView {
     private let label: NSTextField = {
         let tf = NSTextField(labelWithString: "")
         tf.translatesAutoresizingMaskIntoConstraints = false
-        tf.font = .systemFont(ofSize: 11.5, weight: .medium)
+        tf.font = .systemFont(ofSize: 12, weight: .medium)
         tf.lineBreakMode = .byTruncatingTail
         return tf
     }()
@@ -418,16 +448,20 @@ public final class StatusCellView: NSTableCellView {
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 5
-        pillView.addSubview(stack)
+        pillView.contentView?.addSubview(stack)
         addSubview(pillView)
+        if let pillContent = pillView.contentView {
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: pillContent.leadingAnchor, constant: 8),
+                stack.trailingAnchor.constraint(equalTo: pillContent.trailingAnchor, constant: -8),
+                stack.topAnchor.constraint(equalTo: pillContent.topAnchor, constant: 3),
+                stack.bottomAnchor.constraint(equalTo: pillContent.bottomAnchor, constant: -3),
+            ])
+        }
         NSLayoutConstraint.activate([
             pulseDot.widthAnchor.constraint(equalToConstant: 6),
             pulseDot.heightAnchor.constraint(equalToConstant: 6),
-            stack.leadingAnchor.constraint(equalTo: pillView.leadingAnchor, constant: 7),
-            stack.trailingAnchor.constraint(equalTo: pillView.trailingAnchor, constant: -7),
-            stack.topAnchor.constraint(equalTo: pillView.topAnchor, constant: 2.5),
-            stack.bottomAnchor.constraint(equalTo: pillView.bottomAnchor, constant: -2.5),
-            pillView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            pillView.leadingAnchor.constraint(equalTo: leadingAnchor),
             pillView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -2),
             pillView.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
@@ -469,16 +503,16 @@ public final class StatusCellView: NSTableCellView {
             iconView.isHidden = true
             label.stringValue = localization.gui("STATUS_QUEUED")
             label.textColor = .secondaryLabelColor
-            pillView.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
+            pillView.fillColor = .quaternaryLabelColor
 
         case .running:
             pillView.isHidden = false
             iconView.isHidden = true
             pulseDot.isHidden = false
-            pulseDot.layer?.backgroundColor = CharlotteTheme.accent.cgColor
+            pulseDot.fillColor = CharlotteTheme.accent
             label.stringValue = Self.localizedStage(stage, localization: localization)
             label.textColor = CharlotteTheme.accent
-            pillView.layer?.backgroundColor = CharlotteTheme.pillBackground(for: CharlotteTheme.accent).cgColor
+            pillView.fillColor = CharlotteTheme.pillBackground(for: CharlotteTheme.accent)
             startPulseIfAllowed()
 
         case .done:
@@ -490,7 +524,7 @@ public final class StatusCellView: NSTableCellView {
             iconView.contentTintColor = CharlotteTheme.success
             label.stringValue = localization.gui("STATUS_DONE")
             label.textColor = CharlotteTheme.success
-            pillView.layer?.backgroundColor = CharlotteTheme.pillBackground(for: CharlotteTheme.success).cgColor
+            pillView.fillColor = CharlotteTheme.pillBackground(for: CharlotteTheme.success)
 
         case .notEncoded:
             // Upstream v3.0.2 distinct amber warning fallback status (output valid, encode failed).
@@ -502,7 +536,7 @@ public final class StatusCellView: NSTableCellView {
             iconView.contentTintColor = CharlotteTheme.warning
             label.stringValue = localization.gui("STATUS_NOT_ENCODED")
             label.textColor = CharlotteTheme.warning
-            pillView.layer?.backgroundColor = CharlotteTheme.pillBackground(for: CharlotteTheme.warning).cgColor
+            pillView.fillColor = CharlotteTheme.pillBackground(for: CharlotteTheme.warning)
 
         case .skipped:
             pillView.isHidden = false
@@ -511,7 +545,7 @@ public final class StatusCellView: NSTableCellView {
             iconView.isHidden = true
             label.stringValue = localization.gui("STATUS_SKIPPED")
             label.textColor = .secondaryLabelColor
-            pillView.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
+            pillView.fillColor = .quaternaryLabelColor
 
         case .error:
             pillView.isHidden = false
@@ -522,7 +556,7 @@ public final class StatusCellView: NSTableCellView {
             iconView.contentTintColor = CharlotteTheme.error
             label.stringValue = localization.gui("STATUS_ERROR")
             label.textColor = CharlotteTheme.error
-            pillView.layer?.backgroundColor = CharlotteTheme.pillBackground(for: CharlotteTheme.error).cgColor
+            pillView.fillColor = CharlotteTheme.pillBackground(for: CharlotteTheme.error)
 
         case .cancelled:
             pillView.isHidden = false
@@ -531,7 +565,7 @@ public final class StatusCellView: NSTableCellView {
             iconView.isHidden = true
             label.stringValue = localization.gui("STATUS_CANCELLED")
             label.textColor = CharlotteTheme.warning
-            pillView.layer?.backgroundColor = CharlotteTheme.pillBackground(for: CharlotteTheme.warning).cgColor
+            pillView.fillColor = CharlotteTheme.pillBackground(for: CharlotteTheme.warning)
         }
     }
 
@@ -573,6 +607,7 @@ public final class ProgressCellView: NSTableCellView {
 
     private var displayedItemID: UUID?
     private var displayedFraction: Double = 0.0
+    private var displayedStatus: JobStatus = .pending
 
     private let trackView: NSView = {
         let view = NSView()
@@ -591,7 +626,7 @@ public final class ProgressCellView: NSTableCellView {
     private let percentLabel: NSTextField = {
         let tf = NSTextField(labelWithString: "")
         tf.translatesAutoresizingMaskIntoConstraints = false
-        tf.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        tf.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         tf.textColor = .secondaryLabelColor
         tf.alignment = .right
         tf.lineBreakMode = .byClipping
@@ -612,10 +647,10 @@ public final class ProgressCellView: NSTableCellView {
             trackView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
             trackView.centerYAnchor.constraint(equalTo: centerYAnchor),
             trackView.heightAnchor.constraint(equalToConstant: 6),
-            percentLabel.leadingAnchor.constraint(equalTo: trackView.trailingAnchor, constant: 6),
-            percentLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            percentLabel.leadingAnchor.constraint(equalTo: trackView.trailingAnchor, constant: 8),
+            percentLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             percentLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            percentLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 38),
+            percentLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 40),
         ])
     }
 
@@ -628,7 +663,16 @@ public final class ProgressCellView: NSTableCellView {
         super.prepareForReuse()
         displayedItemID = nil
         displayedFraction = 0.0
+        displayedStatus = .pending
         fillLayer.removeAllAnimations()
+    }
+
+    public override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            trackView.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
+            fillLayer.backgroundColor = fillColor(for: displayedStatus).cgColor
+        }
     }
 
     public override func layout() {
@@ -637,6 +681,7 @@ public final class ProgressCellView: NSTableCellView {
     }
 
     public func configure(itemID: UUID, fraction: Double, status: JobStatus, hasProgress: Bool) {
+        displayedStatus = status
         guard hasProgress else {
             trackView.isHidden = true
             percentLabel.isHidden = true
@@ -657,8 +702,10 @@ public final class ProgressCellView: NSTableCellView {
         displayedItemID = itemID
         displayedFraction = clamped
 
-        trackView.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
-        fillLayer.backgroundColor = fillColor(for: status).cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            trackView.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
+            fillLayer.backgroundColor = fillColor(for: status).cgColor
+        }
         percentLabel.stringValue = "\(Int((clamped * 100.0).rounded()))%"
         updateFillFrame(fraction: clamped, animated: animateForward)
     }

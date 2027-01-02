@@ -25,17 +25,37 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
 
     public let store: MainStore
 
-    /// Callbacks to `MainWindowController` for presenting sheets / Finder actions.
+    /// Callbacks to `MainWindowController` for presenting sheets / Finder actions / empty-state imports.
     public var onRequestManualKey: ((_ item: QueueItem) -> Void)?
     public var onRequestRevealOutput: ((_ item: QueueItem) -> Void)?
     public var onRequestOpenOutputFolder: (() -> Void)?
+    public var onRequestOpenFolder: (() -> Void)?
+    public var onRequestAddFiles: (() -> Void)?
+    public var onRequestLoadFromGame: ((_ anchorView: NSView) -> Void)?
 
     private let scrollView = NSScrollView()
     public let tableView = QueueTableView()
     private let checkHeaderCell = TriStateCheckHeaderCell()
-    private let emptyStateView = NSStackView()
+
+    // Full-canvas empty-queue state (hides orphan table headers & gridlines when queue has 0 items).
+    private let emptyQueueContainer = NSBox()
+    private let emptyIconBadge = NSBox()
     private let emptyTitleLabel = NSTextField(labelWithString: "")
-    private let emptyHintLabel = NSTextField(labelWithString: "")
+    private let emptyHintLabel = NSTextField(wrappingLabelWithString: "")
+    internal let emptyLoadFromGameButton = NSButton(title: "", target: nil, action: nil)
+    internal let emptyOpenFolderButton = NSButton(title: "", target: nil, action: nil)
+    internal let emptyAddFilesButton = NSButton(title: "", target: nil, action: nil)
+    private var emptyPrimaryWidthConstraint: NSLayoutConstraint?
+
+    // Centered empty-filter state (shown over gridless table when queue is non-empty but filter yields 0 matches).
+    private let emptyFilterStack = NSStackView()
+    private let emptyFilterTitleLabel = NSTextField(labelWithString: "")
+    private let emptyFilterHintLabel = NSTextField(wrappingLabelWithString: "")
+    internal let emptyClearFilterButton = NSButton(title: "", target: nil, action: nil)
+
+    internal var isTableHiddenForEmptyQueue: Bool { scrollView.isHidden }
+    internal var isEmptyQueueStateVisible: Bool { !emptyQueueContainer.isHidden }
+    internal var isEmptyFilterStateVisible: Bool { !emptyFilterStack.isHidden }
 
     private var visibleRowByID: [UUID: Int] = [:]
     private var pendingProbeIDs = Set<UUID>()
@@ -149,6 +169,9 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
                 col.headerCell = checkHeaderCell
                 col.resizingMask = []
             } else if let sortKey {
+                if colID == ColumnID.size {
+                    col.headerCell.alignment = .right
+                }
                 col.sortDescriptorPrototype = NSSortDescriptor(key: sortKey.rawValue, ascending: true)
             }
             tableView.addTableColumn(col)
@@ -176,33 +199,157 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
     }
 
     private func configureEmptyState() {
-        let symbol = NSImageView()
-        symbol.image = NSImage(systemSymbolName: "film.stack", accessibilityDescription: nil)
-        symbol.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 38, weight: .light)
-        symbol.contentTintColor = .tertiaryLabelColor
+        // 1. Full-canvas empty-queue state (shown when store.allItems.isEmpty).
+        emptyQueueContainer.translatesAutoresizingMaskIntoConstraints = false
+        emptyQueueContainer.boxType = .custom
+        emptyQueueContainer.borderType = .noBorder
+        emptyQueueContainer.borderWidth = 0
+        emptyQueueContainer.fillColor = .textBackgroundColor
+        emptyQueueContainer.contentViewMargins = .zero
 
-        emptyTitleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
-        emptyTitleLabel.textColor = .secondaryLabelColor
+        emptyIconBadge.translatesAutoresizingMaskIntoConstraints = false
+        emptyIconBadge.boxType = .custom
+        emptyIconBadge.borderType = .noBorder
+        emptyIconBadge.borderWidth = 0
+        emptyIconBadge.cornerRadius = 14
+        emptyIconBadge.fillColor = .quaternaryLabelColor
+        emptyIconBadge.contentViewMargins = .zero
+
+        let symbol = NSImageView()
+        symbol.translatesAutoresizingMaskIntoConstraints = false
+        symbol.image = NSImage(systemSymbolName: "film.stack", accessibilityDescription: nil)
+        symbol.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 24, weight: .medium)
+        symbol.contentTintColor = .secondaryLabelColor
+        emptyIconBadge.contentView?.addSubview(symbol)
+        if let badgeContent = emptyIconBadge.contentView {
+            NSLayoutConstraint.activate([
+                symbol.centerXAnchor.constraint(equalTo: badgeContent.centerXAnchor),
+                symbol.centerYAnchor.constraint(equalTo: badgeContent.centerYAnchor),
+            ])
+        }
+
+        emptyTitleLabel.font = .systemFont(ofSize: 20, weight: .semibold)
+        emptyTitleLabel.textColor = .labelColor
         emptyTitleLabel.alignment = .center
 
         emptyHintLabel.font = .systemFont(ofSize: 13, weight: .regular)
-        emptyHintLabel.textColor = .tertiaryLabelColor
+        emptyHintLabel.textColor = .secondaryLabelColor
         emptyHintLabel.alignment = .center
-        emptyHintLabel.maximumNumberOfLines = 2
+        emptyHintLabel.preferredMaxLayoutWidth = 380
 
-        emptyStateView.translatesAutoresizingMaskIntoConstraints = false
-        emptyStateView.orientation = .vertical
-        emptyStateView.alignment = .centerX
-        emptyStateView.spacing = 8
-        emptyStateView.addArrangedSubview(symbol)
-        emptyStateView.addArrangedSubview(emptyTitleLabel)
-        emptyStateView.addArrangedSubview(emptyHintLabel)
-        view.addSubview(emptyStateView)
+        for btn in [emptyLoadFromGameButton, emptyOpenFolderButton, emptyAddFilesButton] {
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.bezelStyle = .push
+            btn.borderShape = .capsule
+            btn.controlSize = .large
+            btn.imagePosition = .imageLeading
+            btn.imageHugsTitle = true
+            btn.target = self
+        }
+        emptyLoadFromGameButton.action = #selector(emptyLoadFromGamePressed(_:))
+        emptyOpenFolderButton.action = #selector(emptyOpenFolderPressed(_:))
+        emptyAddFilesButton.action = #selector(emptyAddFilesPressed(_:))
+
+        let secondaryRow = NSStackView(views: [
+            emptyOpenFolderButton,
+            emptyAddFilesButton,
+        ])
+        secondaryRow.translatesAutoresizingMaskIntoConstraints = false
+        secondaryRow.orientation = .horizontal
+        secondaryRow.alignment = .centerY
+        secondaryRow.spacing = 10
+
+        let actionsStack = NSStackView(views: [
+            emptyLoadFromGameButton,
+            secondaryRow,
+        ])
+        actionsStack.translatesAutoresizingMaskIntoConstraints = false
+        actionsStack.orientation = .vertical
+        actionsStack.alignment = .centerX
+        actionsStack.spacing = 10
+        actionsStack.detachesHiddenViews = true
+
+        let emptyStack = NSStackView(views: [
+            emptyIconBadge,
+            emptyTitleLabel,
+            emptyHintLabel,
+            actionsStack,
+        ])
+        emptyStack.translatesAutoresizingMaskIntoConstraints = false
+        emptyStack.orientation = .vertical
+        emptyStack.alignment = .centerX
+        emptyStack.spacing = 8
+        emptyStack.setCustomSpacing(16, after: emptyIconBadge)
+        emptyStack.setCustomSpacing(24, after: emptyHintLabel)
+
+        emptyQueueContainer.contentView?.addSubview(emptyStack)
+        view.addSubview(emptyQueueContainer)
+
+        emptyPrimaryWidthConstraint = emptyLoadFromGameButton.widthAnchor.constraint(equalTo: secondaryRow.widthAnchor)
+
+        if let containerContent = emptyQueueContainer.contentView {
+            NSLayoutConstraint.activate([
+                emptyIconBadge.widthAnchor.constraint(equalToConstant: 56),
+                emptyIconBadge.heightAnchor.constraint(equalToConstant: 56),
+                emptyOpenFolderButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 128),
+                emptyAddFilesButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 128),
+                emptyOpenFolderButton.widthAnchor.constraint(equalTo: emptyAddFilesButton.widthAnchor),
+                emptyStack.centerXAnchor.constraint(equalTo: containerContent.centerXAnchor),
+                emptyStack.centerYAnchor.constraint(equalTo: containerContent.centerYAnchor, constant: -6),
+                emptyStack.leadingAnchor.constraint(greaterThanOrEqualTo: containerContent.leadingAnchor, constant: 24),
+                emptyStack.trailingAnchor.constraint(lessThanOrEqualTo: containerContent.trailingAnchor, constant: -24),
+            ])
+        }
 
         NSLayoutConstraint.activate([
-            emptyStateView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            emptyStateView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            emptyStateView.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
+            emptyQueueContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            emptyQueueContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            emptyQueueContainer.topAnchor.constraint(equalTo: view.topAnchor),
+            emptyQueueContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+
+        // 2. Centered empty-filter state (shown when queue has items, but active search/filter hides all).
+        let searchSymbol = NSImageView()
+        searchSymbol.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
+        searchSymbol.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 28, weight: .light)
+        searchSymbol.contentTintColor = .tertiaryLabelColor
+
+        emptyFilterTitleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
+        emptyFilterTitleLabel.textColor = .secondaryLabelColor
+        emptyFilterTitleLabel.alignment = .center
+
+        emptyFilterHintLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        emptyFilterHintLabel.textColor = .tertiaryLabelColor
+        emptyFilterHintLabel.alignment = .center
+        emptyFilterHintLabel.preferredMaxLayoutWidth = 360
+
+        emptyClearFilterButton.translatesAutoresizingMaskIntoConstraints = false
+        emptyClearFilterButton.bezelStyle = .push
+        emptyClearFilterButton.borderShape = .capsule
+        emptyClearFilterButton.controlSize = .large
+        emptyClearFilterButton.font = .systemFont(ofSize: 13, weight: .regular)
+        emptyClearFilterButton.tintProminence = .none
+        emptyClearFilterButton.target = self
+        emptyClearFilterButton.action = #selector(emptyClearFilterPressed(_:))
+
+        emptyFilterStack.translatesAutoresizingMaskIntoConstraints = false
+        emptyFilterStack.orientation = .vertical
+        emptyFilterStack.alignment = .centerX
+        emptyFilterStack.spacing = 6
+        emptyFilterStack.addArrangedSubview(searchSymbol)
+        emptyFilterStack.addArrangedSubview(emptyFilterTitleLabel)
+        emptyFilterStack.addArrangedSubview(emptyFilterHintLabel)
+        emptyFilterStack.addArrangedSubview(emptyClearFilterButton)
+        emptyFilterStack.setCustomSpacing(12, after: searchSymbol)
+        emptyFilterStack.setCustomSpacing(16, after: emptyFilterHintLabel)
+        emptyFilterStack.isHidden = true
+        view.addSubview(emptyFilterStack)
+
+        NSLayoutConstraint.activate([
+            emptyClearFilterButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 96),
+            emptyFilterStack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            emptyFilterStack.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: 12),
+            emptyFilterStack.widthAnchor.constraint(lessThanOrEqualToConstant: 380),
         ])
     }
 
@@ -219,6 +366,10 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
             self?.enqueueProbeCoalescedUpdate(ids: ids)
         })
 
+        observerIDs.append(store.observeGameDiscovery { [weak self] in
+            self?.syncEmptyStateActions()
+        })
+
         observerIDs.append(store.observeLocale { [weak self] _ in
             self?.reapplyLocalization()
             self?.reloadFullTablePreservingSelection()
@@ -226,6 +377,7 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
 
         observerIDs.append(store.observeRunState { [weak self] in
             self?.refreshCheckboxEnabledStates()
+            self?.syncEmptyStateActions()
         })
     }
 
@@ -242,8 +394,97 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
         setColumnTitle(ColumnID.progress, loc.gui("COLUMN_PROGRESS"))
 
         emptyTitleLabel.stringValue = loc.gui("EMPTY_QUEUE_TITLE")
-        emptyHintLabel.stringValue = loc.gui("EMPTY_QUEUE_HINT")
+        let hintParagraph = NSMutableParagraphStyle()
+        hintParagraph.alignment = .center
+        hintParagraph.lineSpacing = 3
+        emptyHintLabel.attributedStringValue = NSAttributedString(
+            string: loc.gui("EMPTY_QUEUE_HINT"),
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 13, weight: .regular),
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .paragraphStyle: hintParagraph,
+            ]
+        )
+
+        emptyLoadFromGameButton.title = loc.gui("LOAD_FROM_GAME")
+        emptyLoadFromGameButton.image = NSImage(systemSymbolName: "gamecontroller", accessibilityDescription: nil)
+        emptyOpenFolderButton.title = loc.gui("OPEN_FOLDER")
+        emptyOpenFolderButton.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+        emptyAddFilesButton.title = loc.gui("ADD_FILES")
+        emptyAddFilesButton.image = NSImage(systemSymbolName: "doc.badge.plus", accessibilityDescription: nil)
+
+        emptyFilterTitleLabel.stringValue = loc.gui("MAC_QUEUE_NO_MATCHES_TITLE")
+        emptyFilterHintLabel.stringValue = loc.gui("MAC_QUEUE_NO_MATCHES_HINT")
+        emptyClearFilterButton.title = loc.gui("CLEAR")
+
+        syncEmptyStateActions()
         tableView.headerView?.needsDisplay = true
+    }
+
+    private func syncEmptyStateActions() {
+        let hasGameInstalls = !store.discoveredGameInstalls.isEmpty
+        let canImport = store.canRunEngine
+
+        // Deactivate width match before detaching hidden primary CTA from actionsStack;
+        // activate only after re-attaching so Auto Layout always has a common ancestor.
+        if !hasGameInstalls {
+            emptyPrimaryWidthConstraint?.isActive = false
+        }
+        emptyLoadFromGameButton.isHidden = !hasGameInstalls
+        if hasGameInstalls {
+            emptyPrimaryWidthConstraint?.isActive = true
+        }
+
+        emptyLoadFromGameButton.isEnabled = canImport
+        emptyOpenFolderButton.isEnabled = canImport
+        emptyAddFilesButton.isEnabled = canImport
+
+        let primaryFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+        let secondaryFont = NSFont.systemFont(ofSize: 13, weight: .regular)
+        let primarySymbol = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        let secondarySymbol = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .regular)
+
+        if hasGameInstalls {
+            emptyLoadFromGameButton.tintProminence = .primary
+            emptyLoadFromGameButton.font = primaryFont
+            emptyLoadFromGameButton.symbolConfiguration = primarySymbol
+
+            emptyOpenFolderButton.tintProminence = .none
+            emptyOpenFolderButton.font = secondaryFont
+            emptyOpenFolderButton.symbolConfiguration = secondarySymbol
+
+            emptyAddFilesButton.tintProminence = .none
+            emptyAddFilesButton.font = secondaryFont
+            emptyAddFilesButton.symbolConfiguration = secondarySymbol
+        } else {
+            emptyLoadFromGameButton.tintProminence = .none
+            emptyLoadFromGameButton.font = secondaryFont
+            emptyLoadFromGameButton.symbolConfiguration = secondarySymbol
+
+            emptyOpenFolderButton.tintProminence = .primary
+            emptyOpenFolderButton.font = primaryFont
+            emptyOpenFolderButton.symbolConfiguration = primarySymbol
+
+            emptyAddFilesButton.tintProminence = .none
+            emptyAddFilesButton.font = secondaryFont
+            emptyAddFilesButton.symbolConfiguration = secondarySymbol
+        }
+    }
+
+    @objc private func emptyLoadFromGamePressed(_ sender: NSButton) {
+        onRequestLoadFromGame?(sender)
+    }
+
+    @objc private func emptyOpenFolderPressed(_ sender: Any?) {
+        onRequestOpenFolder?()
+    }
+
+    @objc private func emptyAddFilesPressed(_ sender: Any?) {
+        onRequestAddFiles?()
+    }
+
+    @objc private func emptyClearFilterPressed(_ sender: Any?) {
+        store.clearFilter()
     }
 
     private func setColumnTitle(_ id: NSUserInterfaceItemIdentifier, _ title: String) {
@@ -265,7 +506,13 @@ public final class QueueViewController: NSViewController, NSTableViewDataSource,
     private func reloadFullTablePreservingSelection() {
         rebuildVisibleRowIndexMap()
         checkHeaderCell.checkState = store.visibleCheckedHeaderState
-        emptyStateView.isHidden = !store.visibleItems.isEmpty
+
+        let isQueueEmpty = store.allItems.isEmpty
+        let isFilterEmpty = !isQueueEmpty && store.visibleItems.isEmpty
+        scrollView.isHidden = isQueueEmpty
+        emptyQueueContainer.isHidden = !isQueueEmpty
+        emptyFilterStack.isHidden = !isFilterEmpty
+        syncEmptyStateActions()
 
         isSyncingSelection = true
         tableView.reloadData()

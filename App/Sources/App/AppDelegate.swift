@@ -49,6 +49,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let mainWC = MainWindowController(store: appStore)
         mainWC.onShowSettings = { [weak self] in self?.showSettingsWindow() }
+        mainWC.onShowSettingsTab = { [weak self] tab in self?.showSettingsWindow(selectingTab: tab) }
         mainWC.onShowReleaseHistory = { [weak self] in self?.showReleaseHistoryWindow() }
         mainWC.onShowAbout = { [weak self] in self?.showAboutPanel() }
         mainWC.onCheckForUpdates = { [weak self] in self?.checkForUpdatesNow() }
@@ -165,12 +166,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Auxiliary Windows & Panels
 
-    public func showSettingsWindow() {
+    public func showSettingsWindow(selectingTab tab: SettingsTab? = nil) {
         guard let store else { return }
         if settingsWindowController == nil {
             settingsWindowController = SettingsWindowController(store: store)
         }
-        settingsWindowController?.present()
+        settingsWindowController?.present(selectingTab: tab)
     }
 
     public func showReleaseHistoryWindow() {

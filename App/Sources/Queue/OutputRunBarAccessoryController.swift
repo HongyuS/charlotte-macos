@@ -1,21 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import AppKit
+import CharlotteEngine
 import CharlotteResources
 import Foundation
 
 /// Fixed-height docked bottom Output/Run bar pinned below `WorkspaceSplitViewController`
 /// inside `WorkspaceContainerViewController` so it never overlaps the Queue table or Log drawer.
 ///
-/// Serves as the single canonical output destination picker sharing `settings.outputDirectory`.
+/// Serves as the single canonical output destination picker sharing `settings.outputDirectory`
+/// alongside a compact one-click video quality preset switcher synced with Settings.
 @MainActor
 public final class OutputRunBarAccessoryController: NSViewController, NSTextFieldDelegate {
+    private enum QualityMenuTag {
+        static let custom = 4
+        static let openSettings = 99
+    }
+
     public let store: MainStore
+    public var onOpenVideoSettings: (() -> Void)?
 
     private let folderIcon = NSImageView()
     private let outputLabel = NSTextField(labelWithString: "")
     private let outputField = NSTextField()
     private let browseButton = NSButton(title: "", target: nil, action: nil)
+    internal let qualityPresetPopup = NSPopUpButton(title: "", pullDownMenu: NSMenu())
     private let skipButton = NSButton(title: "", target: nil, action: nil)
     private let primaryButton = NSButton(title: "", target: nil, action: nil)
 
@@ -32,7 +41,7 @@ public final class OutputRunBarAccessoryController: NSViewController, NSTextFiel
     }
 
     public override func loadView() {
-        let container = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 720, height: 52))
+        let container = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 720, height: 58))
         container.translatesAutoresizingMaskIntoConstraints = false
         container.material = .headerView
         container.blendingMode = .withinWindow
@@ -42,6 +51,10 @@ public final class OutputRunBarAccessoryController: NSViewController, NSTextFiel
         let separator = NSBox()
         separator.boxType = .separator
         separator.translatesAutoresizingMaskIntoConstraints = false
+
+        let groupDivider = NSBox()
+        groupDivider.boxType = .separator
+        groupDivider.translatesAutoresizingMaskIntoConstraints = false
 
         folderIcon.translatesAutoresizingMaskIntoConstraints = false
         folderIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
@@ -73,8 +86,16 @@ public final class OutputRunBarAccessoryController: NSViewController, NSTextFiel
         browseButton.setContentHuggingPriority(.required, for: .horizontal)
         browseButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
+        qualityPresetPopup.translatesAutoresizingMaskIntoConstraints = false
+        qualityPresetPopup.autoenablesItems = false
+        qualityPresetPopup.setContentHuggingPriority(.required, for: .horizontal)
+        qualityPresetPopup.setContentCompressionResistancePriority(.required, for: .horizontal)
+
         skipButton.translatesAutoresizingMaskIntoConstraints = false
-        skipButton.bezelStyle = .push
+        skipButton.bezelStyle = .glass
+        skipButton.borderShape = .capsule
+        skipButton.controlSize = .large
+        skipButton.tintProminence = .none
         skipButton.target = self
         skipButton.action = #selector(skipCurrentFile(_:))
         skipButton.isHidden = true
@@ -82,35 +103,44 @@ public final class OutputRunBarAccessoryController: NSViewController, NSTextFiel
         skipButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         primaryButton.translatesAutoresizingMaskIntoConstraints = false
-        primaryButton.bezelStyle = .push
+        primaryButton.bezelStyle = .glass
         primaryButton.borderShape = .capsule
+        primaryButton.controlSize = .large
         primaryButton.tintProminence = .primary
+        primaryButton.imageHugsTitle = true
         primaryButton.keyEquivalent = "\r"
         primaryButton.target = self
         primaryButton.action = #selector(primaryActionPressed(_:))
         primaryButton.setContentHuggingPriority(.required, for: .horizontal)
         primaryButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let stack = NSStackView(views: [folderIcon, outputLabel, outputField, browseButton, skipButton, primaryButton])
+        let stack = NSStackView(views: [folderIcon, outputLabel, outputField, browseButton, groupDivider, qualityPresetPopup, skipButton, primaryButton])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 8
         stack.setCustomSpacing(5, after: folderIcon)
+        stack.setCustomSpacing(12, after: browseButton)
+        stack.setCustomSpacing(12, after: groupDivider)
+        stack.setCustomSpacing(10, after: qualityPresetPopup)
 
         container.addSubview(separator)
         container.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            container.heightAnchor.constraint(equalToConstant: 52),
+            container.heightAnchor.constraint(equalToConstant: 58),
             separator.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             separator.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             separator.topAnchor.constraint(equalTo: container.topAnchor),
 
-            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            groupDivider.widthAnchor.constraint(equalToConstant: 1),
+            groupDivider.heightAnchor.constraint(equalToConstant: 22),
+
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
             stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            outputField.widthAnchor.constraint(greaterThanOrEqualToConstant: 160),
+            outputField.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            primaryButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 96),
         ])
 
         bindStore()
@@ -143,8 +173,65 @@ public final class OutputRunBarAccessoryController: NSViewController, NSTextFiel
         outputField.setAccessibilityLabel(outputTitle)
         browseButton.title = loc.gui("BROWSE")
         browseButton.toolTip = loc.gui("CHOOSE_OUTPUT_TIP")
+        qualityPresetPopup.setAccessibilityLabel(loc.gui("MAC_VIDEO_SECTION_PRESET"))
         skipButton.title = loc.gui("SKIP_FILE")
         skipButton.toolTip = loc.gui("SKIP_FILE_TIP")
+        rebuildQualityPresetMenu()
+    }
+
+    private func rebuildQualityPresetMenu() {
+        guard isViewLoaded else { return }
+        let loc = store.localization
+        let opts = store.settings.options
+        let activePreset = opts.videoQualityPreset
+        let liveSpec = VideoQualityPresentation.liveSpec(for: opts, localization: loc)
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        for (index, preset) in VideoQualityPreset.selectablePresets.enumerated() {
+            let item = NSMenuItem(
+                title: VideoQualityPresentation.title(for: preset, localization: loc),
+                action: #selector(qualityPresetItemSelected(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.tag = index
+            item.state = (preset == activePreset) ? .on : .off
+            item.subtitle = VideoQualityPresentation.menuSubtitle(for: preset, localization: loc)
+            menu.addItem(item)
+        }
+
+        if activePreset == .custom {
+            menu.addItem(.separator())
+            let customItem = NSMenuItem(
+                title: VideoQualityPresentation.title(for: .custom, localization: loc),
+                action: nil,
+                keyEquivalent: ""
+            )
+            customItem.tag = QualityMenuTag.custom
+            customItem.state = .on
+            customItem.subtitle = liveSpec
+            menu.addItem(customItem)
+        }
+
+        menu.addItem(.separator())
+        let openSettingsItem = NSMenuItem(
+            title: loc.gui("MAC_VIDEO_OPEN_SETTINGS_MENU"),
+            action: #selector(openVideoSettingsSelected(_:)),
+            keyEquivalent: ""
+        )
+        openSettingsItem.target = self
+        openSettingsItem.tag = QualityMenuTag.openSettings
+        menu.addItem(openSettingsItem)
+
+        qualityPresetPopup.menu = menu
+        // AppKit's NSPopUpButtonCell.setMenu(_:) hides item 0 on pull-down buttons even when
+        // usesItemFromMenu == false; explicitly keep item 0 ("Original") visible in the menu.
+        menu.items.first?.isHidden = false
+        qualityPresetPopup.title = VideoQualityPresentation.title(for: activePreset, localization: loc)
+        qualityPresetPopup.invalidateIntrinsicContentSize()
+        qualityPresetPopup.toolTip = loc.gui("MAC_VIDEO_PRESET_POPUP_TIP", values: ["spec": liveSpec])
     }
 
     /// Commits any pending output path edit before launching a batch run.
@@ -166,6 +253,8 @@ public final class OutputRunBarAccessoryController: NSViewController, NSTextFiel
         let idle = !store.isBusy
         outputField.isEnabled = idle
         browseButton.isEnabled = idle
+        qualityPresetPopup.isEnabled = idle
+        rebuildQualityPresetMenu()
 
         if store.isRunningJobs {
             skipButton.isHidden = false
@@ -240,6 +329,19 @@ public final class OutputRunBarAccessoryController: NSViewController, NSTextFiel
         } else if panel.runModal() == .OK, let url = panel.url {
             store.setOutputDirectory(url.path)
         }
+    }
+
+    @objc private func qualityPresetItemSelected(_ sender: NSMenuItem) {
+        guard !store.isBusy else { return }
+        let tag = sender.tag
+        guard tag >= 0, tag < VideoQualityPreset.selectablePresets.count else { return }
+        let preset = VideoQualityPreset.selectablePresets[tag]
+        store.updateSettings { $0.options.apply(preset) }
+    }
+
+    @objc private func openVideoSettingsSelected(_ sender: NSMenuItem) {
+        guard !store.isBusy else { return }
+        onOpenVideoSettings?()
     }
 
     @objc private func skipCurrentFile(_ sender: Any?) {

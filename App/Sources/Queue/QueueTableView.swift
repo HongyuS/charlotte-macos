@@ -20,6 +20,30 @@ public final class QueueTableView: NSTableView {
         return contextMenuProvider?(targetRow)
     }
 
+    /// Draw horizontal separators strictly below populated rows (`0..<numberOfRows`)
+    /// so empty space and empty-filter tables never display ghost horizontal grid lines.
+    public override func drawGrid(inClipRect clipRect: NSRect) {
+        guard gridStyleMask.contains(.solidHorizontalGridLineMask), numberOfRows > 0 else {
+            return
+        }
+        let visibleRange = rows(in: clipRect)
+        guard visibleRange.length > 0 else { return }
+
+        let upper = min(visibleRange.location + visibleRange.length, numberOfRows)
+        gridColor.setFill()
+        let lineThickness = 1.0 / max(1.0, window?.backingScaleFactor ?? 2.0)
+        for rowIdx in visibleRange.location..<upper {
+            let rowRect = rect(ofRow: rowIdx)
+            let lineRect = NSRect(
+                x: clipRect.minX,
+                y: rowRect.maxY - lineThickness,
+                width: clipRect.width,
+                height: lineThickness
+            )
+            lineRect.fill()
+        }
+    }
+
     public override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let isPlainOrShift = flags.subtracting(.shift).isEmpty

@@ -47,7 +47,7 @@ public final class MainWindowController: NSWindowController,
     NSMenuItemValidation
 {
     private enum ToolbarID {
-        static let main = NSToolbar.Identifier("CharlotteMainToolbar")
+        static let main = NSToolbar.Identifier("CharlotteMainToolbarV2")
         static let openFolder = NSToolbarItem.Identifier("charlotte.openFolder")
         static let loadFromGame = NSToolbarItem.Identifier("charlotte.loadFromGame")
         static let addFiles = NSToolbarItem.Identifier("charlotte.addFiles")
@@ -63,6 +63,7 @@ public final class MainWindowController: NSWindowController,
     private let dropHostView = DropHostView()
 
     public var onShowSettings: (() -> Void)?
+    public var onShowSettingsTab: ((SettingsTab) -> Void)?
     public var onShowReleaseHistory: (() -> Void)?
     public var onShowAbout: (() -> Void)?
     public var onCheckForUpdates: (() -> Void)?
@@ -180,6 +181,15 @@ public final class MainWindowController: NSWindowController,
         queueVC.onRequestOpenOutputFolder = { [weak self] in
             self?.openOutputFolder(nil)
         }
+        queueVC.onRequestOpenFolder = { [weak self] in
+            self?.openFolder(nil)
+        }
+        queueVC.onRequestAddFiles = { [weak self] in
+            self?.addFiles(nil)
+        }
+        queueVC.onRequestLoadFromGame = { [weak self] anchorView in
+            self?.presentLoadFromGameAction(from: anchorView)
+        }
 
         let inspectorVC = mainSplitViewController.inspectorViewController
         inspectorVC.onRequestManualKey = { [weak self] item in
@@ -190,6 +200,14 @@ public final class MainWindowController: NSWindowController,
         }
         inspectorVC.onRequestRevealOutput = { [weak self] item in
             self?.revealOutput(for: item)
+        }
+
+        mainSplitViewController.outputRunBarAccessoryController.onOpenVideoSettings = { [weak self] in
+            if let onShowSettingsTab = self?.onShowSettingsTab {
+                onShowSettingsTab(.videoEncoding)
+            } else {
+                self?.onShowSettings?()
+            }
         }
 
         // Hook pre-run card assets (8-stem gated) and missing fonts alert into MainStore.
@@ -382,8 +400,8 @@ public final class MainWindowController: NSWindowController,
 
     public func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
-            ToolbarID.openFolder,
             ToolbarID.loadFromGame,
+            ToolbarID.openFolder,
             ToolbarID.addFiles,
             .flexibleSpace,
             ToolbarID.search,
@@ -397,8 +415,8 @@ public final class MainWindowController: NSWindowController,
 
     public func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
-            ToolbarID.openFolder,
             ToolbarID.loadFromGame,
+            ToolbarID.openFolder,
             ToolbarID.addFiles,
             ToolbarID.search,
             ToolbarID.retryFailed,
@@ -553,6 +571,10 @@ public final class MainWindowController: NSWindowController,
 
     private func rebuildLoadFromGameMenu() {
         guard let loadFromGameItem else { return }
+        loadFromGameItem.menu = makeLoadFromGameMenu()
+    }
+
+    private func makeLoadFromGameMenu() -> NSMenu {
         let loc = store.localization
         let menu = NSMenu()
         let installs = store.discoveredGameInstalls
@@ -596,7 +618,24 @@ public final class MainWindowController: NSWindowController,
         refresh.target = self
         menu.addItem(refresh)
 
-        loadFromGameItem.menu = menu
+        return menu
+    }
+
+    private func presentLoadFromGameAction(from anchorView: NSView) {
+        guard store.canRunEngine else { return }
+        if store.discoveredGameInstalls.isEmpty {
+            store.refreshGameDiscovery()
+        }
+        let installs = store.discoveredGameInstalls
+        if installs.count == 1 {
+            loadCutscenes(from: installs[0])
+        } else if installs.count > 1 {
+            let menu = makeLoadFromGameMenu()
+            let origin = NSPoint(x: 0, y: anchorView.bounds.height + 4)
+            menu.popUp(positioning: nil, at: origin, in: anchorView)
+        } else {
+            store.appendLog(level: .warning, message: store.localization.gui("GAME_NOT_FOUND_MESSAGE"))
+        }
     }
 
     // MARK: - NSSearchFieldDelegate

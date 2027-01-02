@@ -678,7 +678,13 @@ struct CharlotteAppTests {
             toolbar.items.first { $0.itemIdentifier == .toggleInspector }
         )
 
-        // Idle: file/queue input toolbar buttons enabled.
+        // Idle: file/queue input toolbar buttons enabled and ordered Load from Game -> Open Folder -> Add Files.
+        let leadingOrder = toolbar.items.prefix(3).map(\.action)
+        #expect(leadingOrder == [
+            #selector(MainWindowController.loadFromGame(_:)),
+            #selector(MainWindowController.openFolder(_:)),
+            #selector(MainWindowController.addFiles(_:)),
+        ])
         #expect(validator.validateToolbarItem(openFolderItem) == true)
         #expect(validator.validateToolbarItem(addFilesItem) == true)
         #expect(validator.validateToolbarItem(loadFromGameItem) == true)
@@ -750,5 +756,231 @@ struct CharlotteAppTests {
         settingsWC.flushPendingEdits()
         #expect(store.settings.options.encoderMode == .videoToolboxFast)
         #expect(store.settings.options.upscaleHeight == 1440)
+
+        // Switching back to 1080p hides Luma Model, Chroma Upscaling, and Precision rows and shrinks window height.
+        store.updateSettings {
+            $0.options.upscaleModel = .r16f96
+            $0.options.chromaUpscaleMode = .artcnnR8F64Chroma
+            $0.options.upscaleHeight = 2160
+        }
+        let upscaledHeight = settingsWC.window?.contentRect(forFrameRect: settingsWC.window?.frame ?? .zero).height ?? 0
+
+        store.updateSettings {
+            $0.options.upscaleHeight = nil
+        }
+        let sourceResHeight = settingsWC.window?.contentRect(forFrameRect: settingsWC.window?.frame ?? .zero).height ?? 0
+        #expect(sourceResHeight < upscaledHeight)
+        #expect(store.settings.options.upscaleModel == .r16f96)
+        #expect(store.settings.options.chromaUpscaleMode == .artcnnR8F64Chroma)
+    }
+
+    @Test("One-click video quality presets sync across Settings disclosure and main window footer popup")
+    func oneClickVideoPresetsAndFooterPopupSync() throws {
+        let (store, root) = try makeIsolatedStore(initialLocale: .enUS)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let mainWC = MainWindowController(store: store)
+        defer { mainWC.cleanupObservers() }
+
+        let settingsWC = SettingsWindowController(store: store)
+        defer { settingsWC.cleanupObservers() }
+
+        var openedTab: SettingsTab?
+        mainWC.onShowSettingsTab = { tab in
+            openedTab = tab
+            settingsWC.present(selectingTab: tab)
+        }
+
+        let footerVC = mainWC.mainSplitViewController.outputRunBarAccessoryController
+        _ = footerVC.view
+        let popup = footerVC.qualityPresetPopup
+
+        // Factory default is Original (1080p lossless), pull-down mode avoids menu-width bloat and title flash,
+        // and Settings Advanced disclosure starts collapsed.
+        #expect(store.settings.options.videoQualityPreset == .originalLossless)
+        #expect(popup.pullsDown == true)
+        #expect(popup.usesItemFromMenu == false)
+        #expect(popup.title == store.localization.gui("MAC_VIDEO_PRESET_ORIGINAL"))
+        #expect(popup.menu?.items.first?.isHidden == false)
+        #expect(popup.menu?.item(withTag: 0)?.state == .on)
+        #expect(popup.menu?.item(withTag: 2)?.state == .off)
+        #expect(settingsWC.isAdvancedVideoSectionExpanded == false)
+
+        // Switching via Settings segmented control to Balanced 4K (index 2) updates store and footer pull-down immediately.
+        settingsWC.present(selectingTab: .videoEncoding)
+        #expect(settingsWC.tabController.selectedTabViewItemIndex == SettingsTab.videoEncoding.rawValue)
+        let collapsedHeight = settingsWC.window?.contentRect(forFrameRect: settingsWC.window?.frame ?? .zero).height ?? 0
+
+        settingsWC.selectVideoQualityPresetSegment(2)
+        #expect(store.settings.options.videoQualityPreset == .balanced4K)
+        #expect(store.settings.options.upscaleModel == .r8f64)
+        #expect(store.settings.options.chromaUpscaleMode == .artcnnR8F64Chroma)
+        #expect(store.settings.options.encoderMode == .libx265)
+        #expect(store.settings.options.effectivePreset == .medium)
+        #expect(popup.title == store.localization.gui("MAC_VIDEO_PRESET_BALANCED_4K"))
+        #expect(popup.menu?.items.first?.isHidden == false)
+        #expect(popup.menu?.item(withTag: 2)?.state == .on)
+        #expect(popup.menu?.item(withTag: 0)?.state == .off)
+
+        // Expanding Advanced disclosure grows Settings window cleanly; collapsing shrinks it back.
+        settingsWC.setAdvancedVideoSectionExpanded(true)
+        #expect(settingsWC.isAdvancedVideoSectionExpanded == true)
+        let expandedHeight = settingsWC.window?.contentRect(forFrameRect: settingsWC.window?.frame ?? .zero).height ?? 0
+        #expect(expandedHeight > collapsedHeight)
+
+        settingsWC.setAdvancedVideoSectionExpanded(false)
+        #expect(settingsWC.isAdvancedVideoSectionExpanded == false)
+
+        // Selecting Archival 4K (tag 3) from footer pull-down updates store cleanly (retains x265 slow).
+        let menuForArchival = try #require(popup.menu)
+        let archivalIdx = menuForArchival.indexOfItem(withTag: 3)
+        #expect(archivalIdx >= 0)
+        menuForArchival.performActionForItem(at: archivalIdx)
+        #expect(store.settings.options.videoQualityPreset == .archival4K)
+        #expect(store.settings.options.upscaleModel == .r16f96)
+        #expect(store.settings.options.chromaUpscaleMode == .artcnnR8F64Chroma)
+        #expect(store.settings.options.effectivePreset == .slow)
+        #expect(popup.title == store.localization.gui("MAC_VIDEO_PRESET_ARCHIVAL_4K"))
+        #expect(popup.menu?.item(withTag: 3)?.state == .on)
+        #expect(popup.menu?.items.first?.isHidden == false)
+
+        // Clicking "Video & Encoding Settings…" (tag 99) opens tab without mutating button title or active checkmark.
+        let menuForSettings = try #require(popup.menu)
+        let openSettingsIdx = menuForSettings.indexOfItem(withTag: 99)
+        #expect(openSettingsIdx >= 0)
+        menuForSettings.performActionForItem(at: openSettingsIdx)
+        #expect(openedTab == .videoEncoding)
+        #expect(popup.title == store.localization.gui("MAC_VIDEO_PRESET_ARCHIVAL_4K"))
+        #expect(popup.menu?.item(withTag: 3)?.state == .on)
+        #expect(popup.menu?.item(withTag: 99)?.state == .off)
+
+        // Verify compact pull-down width in zh-CN (sized to active title "均衡 4K", NOT "视频与编码设置…").
+        store.setLanguage(.zhCN)
+        settingsWC.selectVideoQualityPresetSegment(2)
+        #expect(popup.title == store.localization.gui("MAC_VIDEO_PRESET_BALANCED_4K"))
+        #expect(popup.intrinsicContentSize.width < 115)
+        #expect(popup.menu?.items.first?.isHidden == false)
+
+        // Customizing a parameter switches footer pull-down to Custom (tag 4) and live-relocalizes cleanly.
+        store.updateSettings { $0.options.upscalePrecision = .fp16 }
+        #expect(store.settings.options.videoQualityPreset == .custom)
+        #expect(popup.title == store.localization.gui("MAC_VIDEO_PRESET_CUSTOM"))
+        #expect(popup.menu?.item(withTag: 4)?.state == .on)
+        #expect(popup.menu?.item(withTag: 2)?.title == store.localization.gui("MAC_VIDEO_PRESET_BALANCED_4K"))
+
+        // While running a batch, footer preset pull-down MUST be disabled.
+        let urls = try makeDummyUSMs(in: root.appendingPathComponent("usm"), names: ["Cs_PresetBusy.usm"])
+        let added = store.addURLs(urls, autoProbe: false)
+        store.beginJobRun(activity: .converting, targets: added)
+        #expect(popup.isEnabled == false)
+    }
+
+    @Test("QueueViewController hides empty table chrome and distinguishes empty queue vs empty filter states")
+    func queueEmptyCanvasAndFilterEmptyState() throws {
+        let (store, root) = try makeIsolatedStore(initialLocale: .zhCN)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let mainWC = MainWindowController(store: store)
+        defer { mainWC.cleanupObservers() }
+
+        let queueVC = mainWC.mainSplitViewController.workspaceSplitViewController.queueViewController
+        _ = queueVC.view
+
+        // 1. Empty queue: table scroll view (header + grid) is hidden; full-canvas empty state is visible.
+        #expect(queueVC.isTableHiddenForEmptyQueue == true)
+        #expect(queueVC.isEmptyQueueStateVisible == true)
+        #expect(queueVC.isEmptyFilterStateVisible == false)
+
+        // Verify clean non-glass large capsule styling, flush primary/secondary edge alignment,
+        // and right-aligned Size column header matching right-aligned size values.
+        let sizeColIdx = queueVC.tableView.column(withIdentifier: NSUserInterfaceItemIdentifier("size"))
+        #expect(sizeColIdx >= 0)
+        #expect(queueVC.tableView.tableColumns[sizeColIdx].headerCell.alignment == .right)
+
+        let mockGameRoot = root.appendingPathComponent("MockCNGame", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: mockGameRoot.appendingPathComponent("YuanShen_Data", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        _ = store.addManualGameDirectories([mockGameRoot])
+
+        queueVC.view.setFrameSize(NSSize(width: 720, height: 420))
+        queueVC.view.layoutSubtreeIfNeeded()
+        #expect(queueVC.emptyLoadFromGameButton.isHidden == false)
+        #expect(queueVC.emptyLoadFromGameButton.bezelStyle == .push)
+        #expect(queueVC.emptyLoadFromGameButton.borderShape == .capsule)
+        #expect(queueVC.emptyLoadFromGameButton.controlSize == .large)
+        #expect(queueVC.emptyOpenFolderButton.bezelStyle == .push)
+        #expect(queueVC.emptyOpenFolderButton.borderShape == .capsule)
+        #expect(queueVC.emptyOpenFolderButton.controlSize == .large)
+        #expect(queueVC.emptyAddFilesButton.bezelStyle == .push)
+        #expect(queueVC.emptyAddFilesButton.borderShape == .capsule)
+        #expect(queueVC.emptyAddFilesButton.controlSize == .large)
+        #expect(queueVC.emptyOpenFolderButton.frame.width >= 128)
+        #expect(abs(queueVC.emptyOpenFolderButton.frame.width - queueVC.emptyAddFilesButton.frame.width) < 1.0)
+        let secondaryPairWidth = queueVC.emptyOpenFolderButton.frame.width + 10 + queueVC.emptyAddFilesButton.frame.width
+        #expect(abs(queueVC.emptyLoadFromGameButton.frame.width - secondaryPairWidth) < 1.0)
+        #expect(queueVC.emptyOpenFolderButton.frame.height >= 28)
+
+        // 2. Adding a cutscene restores the table and hides both empty overlays.
+        let urls = try makeDummyUSMs(in: root.appendingPathComponent("usm"), names: ["Cs_Visible_Alpha.usm"])
+        _ = store.addURLs(urls, autoProbe: false)
+        #expect(queueVC.isTableHiddenForEmptyQueue == false)
+        #expect(queueVC.isEmptyQueueStateVisible == false)
+        #expect(queueVC.isEmptyFilterStateVisible == false)
+
+        // 3. Filtering down to 0 matches keeps the table visible (without ghost gridlines) and shows empty-filter state.
+        store.setFilter(searchText: "nonexistent-query-xyz")
+        #expect(queueVC.isTableHiddenForEmptyQueue == false)
+        #expect(queueVC.isEmptyQueueStateVisible == false)
+        #expect(queueVC.isEmptyFilterStateVisible == true)
+
+        // Clicking Clear Filter restores visible rows cleanly.
+        queueVC.emptyClearFilterButton.performClick(nil)
+        #expect(store.visibleItems.count == 1)
+        #expect(queueVC.isEmptyFilterStateVisible == false)
+    }
+
+    @Test("SettingsWindowController keeps tabView and pane bounds aligned across tall-to-short toolbar switches")
+    func settingsToolbarTabSwitchingPreservesVisiblePaneFrame() throws {
+        let (store, root) = try makeIsolatedStore(initialLocale: .zhCN)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        store.updateSettings { $0.options.apply(.balanced4K) }
+
+        let settingsWC = SettingsWindowController(store: store)
+        defer {
+            settingsWC.window?.close()
+            settingsWC.cleanupObservers()
+        }
+
+        // Open directly to Video & Encoding (Tab 3) with Advanced expanded (tallest state).
+        settingsWC.present(selectingTab: .videoEncoding)
+        settingsWC.setAdvancedVideoSectionExpanded(true)
+
+        let window = try #require(settingsWC.window)
+        let tabVC = settingsWC.tabController
+        window.orderBack(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+
+        // Switch via the real NSToolbarItem action across all tabs: Video (3) -> General (0) -> Game (1) -> General (0) -> Output (2) -> General (0).
+        let toolbarItems = try #require(window.toolbar?.items)
+        #expect(toolbarItems.count == 4)
+
+        for targetIndex in [0, 1, 0, 2, 0] {
+            let item = toolbarItems[targetIndex]
+            let action = try #require(item.action)
+            NSApp.sendAction(action, to: item.target, from: item)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+
+            #expect(tabVC.selectedTabViewItemIndex == targetIndex)
+            let contentSize = window.contentRect(forFrameRect: window.frame).size
+            let activeVC = try #require(tabVC.tabViewItems[targetIndex].viewController)
+            let paneRectInWindow = activeVC.view.convert(activeVC.view.bounds, to: nil)
+
+            #expect(abs(tabVC.tabView.frame.height - contentSize.height) < 1.5)
+            #expect(abs(paneRectInWindow.origin.y) < 1.5)
+            #expect(abs(paneRectInWindow.height - contentSize.height) < 1.5)
+        }
     }
 }

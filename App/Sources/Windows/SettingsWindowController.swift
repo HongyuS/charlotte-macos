@@ -24,6 +24,89 @@ private enum SettingsLayout {
     }
 }
 
+/// Identifiers for the 4 native toolbar tabs in ``SettingsWindowController``.
+public enum SettingsTab: Int, Sendable, CaseIterable {
+    case general = 0
+    case gameAssets = 1
+    case outputMKV = 2
+    case videoEncoding = 3
+}
+
+/// Shared localized presentation helper for ``VideoQualityPreset`` and live ``RunOptions`` specs
+/// used by both Settings (`Video & Encoding`) and the main window footer preset switcher.
+internal enum VideoQualityPresentation {
+    static func title(for preset: VideoQualityPreset, localization loc: LocalizationStore) -> String {
+        switch preset {
+        case .originalLossless: loc.gui("MAC_VIDEO_PRESET_ORIGINAL")
+        case .fast4K: loc.gui("MAC_VIDEO_PRESET_FAST_4K")
+        case .balanced4K: loc.gui("MAC_VIDEO_PRESET_BALANCED_4K")
+        case .archival4K: loc.gui("MAC_VIDEO_PRESET_ARCHIVAL_4K")
+        case .custom: loc.gui("MAC_VIDEO_PRESET_CUSTOM")
+        }
+    }
+
+    static func menuSubtitle(for preset: VideoQualityPreset, localization loc: LocalizationStore) -> String {
+        switch preset {
+        case .originalLossless: loc.gui("MAC_VIDEO_PRESET_ORIGINAL_SUBTITLE")
+        case .fast4K: loc.gui("MAC_VIDEO_PRESET_FAST_4K_SUBTITLE")
+        case .balanced4K: loc.gui("MAC_VIDEO_PRESET_BALANCED_4K_SUBTITLE")
+        case .archival4K: loc.gui("MAC_VIDEO_PRESET_ARCHIVAL_4K_SUBTITLE")
+        case .custom: ""
+        }
+    }
+
+    static func description(for options: RunOptions, localization loc: LocalizationStore) -> String {
+        switch options.videoQualityPreset {
+        case .originalLossless:
+            options.hardSub
+                ? loc.gui("MAC_VIDEO_PRESET_ORIGINAL_HARDSUB_DESC")
+                : loc.gui("MAC_VIDEO_PRESET_ORIGINAL_DESC")
+        case .fast4K:
+            loc.gui("MAC_VIDEO_PRESET_FAST_4K_DESC")
+        case .balanced4K:
+            loc.gui("MAC_VIDEO_PRESET_BALANCED_4K_DESC")
+        case .archival4K:
+            loc.gui("MAC_VIDEO_PRESET_ARCHIVAL_4K_DESC")
+        case .custom:
+            loc.gui("MAC_VIDEO_PRESET_CUSTOM_DESC")
+        }
+    }
+
+    static func liveSpec(for options: RunOptions, localization loc: LocalizationStore) -> String {
+        guard options.reencodes else {
+            return loc.gui("MAC_VIDEO_SPEC_LOSSLESS")
+        }
+
+        var parts: [String] = []
+        if !options.applyRestoration && !options.upscales && options.hardSub {
+            parts.append(loc.gui("MAC_VIDEO_SPEC_HARDSUB_1080P"))
+        } else {
+            parts.append("\(options.resolution)p")
+            if options.applyRestoration {
+                parts.append(loc.gui("MAC_VIDEO_SPEC_RESTORATION"))
+            }
+            if options.upscales {
+                let luma = (options.upscaleModel == .r16f96) ? "R16F96" : "R8F64"
+                let chroma = (options.chromaUpscaleMode == .artcnnR8F64Chroma) ? "R8F64 Chroma" : "Lanczos-3"
+                parts.append("\(luma) + \(chroma)")
+                if options.upscalePrecision == .fp16 {
+                    parts.append("FP16")
+                }
+            }
+        }
+
+        let crfText = RunOptions.formatCRF(options.effectiveCRF)
+        switch options.encoderMode {
+        case .videoToolboxFast:
+            parts.append("VideoToolbox (CRF \(crfText))")
+        case .libx265:
+            let customMarker = (options.x265Params != nil) ? "*" : ""
+            parts.append("libx265 (CRF \(crfText), \(options.effectivePreset.rawValue)\(customMarker))")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
 /// Modeless native macOS Settings window (`⌘,`) hosting a 4-tab toolbar `NSTabViewController`:
 /// 1. `General` (Appearance, Language, Startup Update Check, Reset Actions)
 /// 2. `Game & Assets` (Multi-Directory Game Installations + Unified Local Data & Assets)
@@ -66,12 +149,27 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         fatalError("init(coder:) is not supported")
     }
 
-    public func present() {
+    public func present(selectingTab tab: SettingsTab? = nil) {
         window?.title = store.localization.gui("SETTINGS_TITLE")
+        if let tab, tab.rawValue < tabController.tabViewItems.count {
+            tabController.selectedTabViewItemIndex = tab.rawValue
+        }
         tabController.syncAllTabs()
         tabController.resizeWindowToFitSelectedTab(animated: false)
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    internal var isAdvancedVideoSectionExpanded: Bool {
+        tabController.isAdvancedVideoSectionExpanded
+    }
+
+    internal func setAdvancedVideoSectionExpanded(_ expanded: Bool) {
+        tabController.setAdvancedVideoSectionExpanded(expanded)
+    }
+
+    internal func selectVideoQualityPresetSegment(_ index: Int) {
+        tabController.selectVideoQualityPresetSegment(index)
     }
 
     /// Re-applies localized strings across all 4 tabs and toolbar items.
@@ -219,6 +317,9 @@ internal final class SettingsTabViewController: NSTabViewController {
             y: window.frame.maxY - newFrame.height
         )
         window.setFrame(NSRect(origin: topAnchoredOrigin, size: newFrame.size), display: true, animate: animated)
+        if !animated {
+            window.layoutIfNeeded()
+        }
     }
 
     func syncAllTabs() {
@@ -231,6 +332,20 @@ internal final class SettingsTabViewController: NSTabViewController {
         for pane in panes {
             pane.flushPendingEdits()
         }
+    }
+
+    var isAdvancedVideoSectionExpanded: Bool {
+        videoEncodingVC.isAdvancedExpanded
+    }
+
+    func setAdvancedVideoSectionExpanded(_ expanded: Bool) {
+        _ = videoEncodingVC.view
+        videoEncodingVC.setAdvancedExpanded(expanded, userInitiated: true)
+    }
+
+    func selectVideoQualityPresetSegment(_ index: Int) {
+        _ = videoEncodingVC.view
+        videoEncodingVC.selectPresetSegment(index)
     }
 
     func cleanupObservers() {
@@ -304,7 +419,7 @@ private final class GeneralSettingsViewController: NSViewController, SettingsTab
 
     override func loadView() {
         let root = NSView(frame: NSRect(origin: .zero, size: preferredContentSize))
-        root.translatesAutoresizingMaskIntoConstraints = false
+        root.autoresizingMask = [.width, .height]
         view = root
 
         configurePopup(appearancePopup)
@@ -380,8 +495,7 @@ private final class GeneralSettingsViewController: NSViewController, SettingsTab
 
     func fittedContentHeight() -> CGFloat {
         _ = view
-        view.setFrameSize(NSSize(width: SettingsLayout.windowWidth, height: max(view.frame.height, 200)))
-        view.layoutSubtreeIfNeeded()
+        stack.layoutSubtreeIfNeeded()
         return stack.fittingSize.height + (SettingsLayout.verticalPadding * 2)
     }
 
@@ -525,7 +639,7 @@ private final class GameAssetsSettingsViewController: NSViewController,
 
     override func loadView() {
         let root = NSView(frame: NSRect(origin: .zero, size: preferredContentSize))
-        root.translatesAutoresizingMaskIntoConstraints = false
+        root.autoresizingMask = [.width, .height]
         view = root
 
         // Section A: Game Installations Table
@@ -658,8 +772,7 @@ private final class GameAssetsSettingsViewController: NSViewController,
 
     func fittedContentHeight() -> CGFloat {
         _ = view
-        view.setFrameSize(NSSize(width: SettingsLayout.windowWidth, height: max(view.frame.height, 400)))
-        view.layoutSubtreeIfNeeded()
+        stack.layoutSubtreeIfNeeded()
         return stack.fittingSize.height + (SettingsLayout.verticalPadding * 2)
     }
 
@@ -1151,7 +1264,7 @@ private final class OutputMKVSettingsViewController: NSViewController, SettingsT
 
     override func loadView() {
         let root = NSView(frame: NSRect(origin: .zero, size: preferredContentSize))
-        root.translatesAutoresizingMaskIntoConstraints = false
+        root.autoresizingMask = [.width, .height]
         view = root
 
         configurePopup(audioPopup)
@@ -1251,8 +1364,7 @@ private final class OutputMKVSettingsViewController: NSViewController, SettingsT
 
     func fittedContentHeight() -> CGFloat {
         _ = view
-        view.setFrameSize(NSSize(width: SettingsLayout.windowWidth, height: max(view.frame.height, 260)))
-        view.layoutSubtreeIfNeeded()
+        stack.layoutSubtreeIfNeeded()
         return stack.fittingSize.height + (SettingsLayout.verticalPadding * 2)
     }
 
@@ -1345,7 +1457,7 @@ private final class OutputMKVSettingsViewController: NSViewController, SettingsT
     }
 }
 
-// MARK: - Tab 4: Video & Encoding (NO 300ms Debounce — Strict Focus/Close Commit!)
+// MARK: - Tab 4: Video & Encoding (One-Click Presets + Collapsible Advanced Section)
 
 @MainActor
 private final class VideoEncodingSettingsViewController: NSViewController,
@@ -1358,18 +1470,42 @@ private final class VideoEncodingSettingsViewController: NSViewController,
 
     private let stack = NSStackView()
 
-    // Section 1: Video Processing
-    private let videoSectionHeader = makeSectionHeader()
-    private let restorationCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private let hardSubCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    // Section 1: One-Click Video Quality Preset
+    private let presetSectionHeader = makeSectionHeader()
+    private let customBadgeContainer = NSBox()
+    private let customBadgeLabel = NSTextField(labelWithString: "")
+    private let presetSegmentedControl = NSSegmentedControl(
+        labels: ["", "", "", ""],
+        trackingMode: .selectOne,
+        target: nil,
+        action: nil
+    )
+    private let presetSpecLabel = NSTextField(wrappingLabelWithString: "")
+    private let presetDescLabel = NSTextField(wrappingLabelWithString: "")
+
+    // Section 2: Content Overlays (orthogonal to quality presets)
+    private let overlaysSectionHeader = makeSectionHeader()
     private let effectCardsCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private let hardSubCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+
+    // Section 3: Collapsible Advanced Video & Encoding Parameters
+    private let advancedDisclosureButton = NSButton(title: "", target: nil, action: nil)
+    private let advancedToggleLabelButton = NSButton(title: "", target: nil, action: nil)
+    private let advancedContainerStack = NSStackView()
+
+    private let restorationCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let resolutionLabel = makeFormLabel()
     private let resolutionPopup = NSPopUpButton()
+    private let upscaleModelLabel = makeFormLabel()
+    private let upscaleModelPopup = NSPopUpButton()
+    private var modelRow: NSGridRow?
+    private let chromaUpscaleLabel = makeFormLabel()
+    private let chromaUpscalePopup = NSPopUpButton()
+    private var chromaRow: NSGridRow?
     private let precisionLabel = makeFormLabel()
     private let precisionPopup = NSPopUpButton()
     private var precisionRow: NSGridRow?
 
-    // Section 2: Encoding
     private let encodingSectionHeader = makeSectionHeader()
     private let encoderLabel = makeFormLabel()
     private let encoderPopup = NSPopUpButton()
@@ -1379,7 +1515,7 @@ private final class VideoEncodingSettingsViewController: NSViewController,
     private let vtHintLabel = NSTextField(wrappingLabelWithString: "")
     private var vtHintRow: NSGridRow?
 
-    // Dynamic Section 3: x265 Preset & Parameters (visible strictly when reencodes && libx265)
+    // Dynamic x265 Preset & Parameters (visible strictly when reencodes && libx265)
     private let x265SectionStack = NSStackView()
     private let presetLabel = makeFormLabel()
     private let presetPopup = NSPopUpButton()
@@ -1390,11 +1526,14 @@ private final class VideoEncodingSettingsViewController: NSViewController,
 
     private var observerIDs: [UUID] = []
     private var isUpdatingControls = false
+    private(set) var isAdvancedExpanded = false
+    private var userToggledAdvancedManually = false
 
     init(store: MainStore) {
         self.store = store
+        self.isAdvancedExpanded = (store.settings.options.videoQualityPreset == .custom)
         super.init(nibName: nil, bundle: nil)
-        preferredContentSize = NSSize(width: SettingsLayout.windowWidth, height: 360)
+        preferredContentSize = NSSize(width: SettingsLayout.windowWidth, height: 280)
     }
 
     @available(*, unavailable)
@@ -1404,20 +1543,102 @@ private final class VideoEncodingSettingsViewController: NSViewController,
 
     override func loadView() {
         let root = NSView(frame: NSRect(origin: .zero, size: preferredContentSize))
-        root.translatesAutoresizingMaskIntoConstraints = false
+        root.autoresizingMask = [.width, .height]
         view = root
 
-        restorationCheck.target = self
-        restorationCheck.action = #selector(videoFlagChanged(_:))
-        hardSubCheck.target = self
-        hardSubCheck.action = #selector(videoFlagChanged(_:))
+        // Section 1: Preset Segmented Control + Custom Badge + Live Summary
+        customBadgeContainer.translatesAutoresizingMaskIntoConstraints = false
+        customBadgeContainer.boxType = .custom
+        customBadgeContainer.borderType = .noBorder
+        customBadgeContainer.borderWidth = 0
+        customBadgeContainer.cornerRadius = 5
+        customBadgeContainer.fillColor = .quaternaryLabelColor
+        customBadgeContainer.contentViewMargins = NSSize(width: 6, height: 2)
+
+        customBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        customBadgeLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
+        customBadgeLabel.textColor = .secondaryLabelColor
+        customBadgeContainer.contentView?.addSubview(customBadgeLabel)
+        if let badgeContent = customBadgeContainer.contentView {
+            NSLayoutConstraint.activate([
+                customBadgeLabel.leadingAnchor.constraint(equalTo: badgeContent.leadingAnchor),
+                customBadgeLabel.trailingAnchor.constraint(equalTo: badgeContent.trailingAnchor),
+                customBadgeLabel.topAnchor.constraint(equalTo: badgeContent.topAnchor),
+                customBadgeLabel.bottomAnchor.constraint(equalTo: badgeContent.bottomAnchor),
+            ])
+        }
+
+        let presetHeaderRow = NSStackView(views: [presetSectionHeader, makeFlexibleSpacer(), customBadgeContainer])
+        presetHeaderRow.orientation = .horizontal
+        presetHeaderRow.alignment = .centerY
+        presetHeaderRow.spacing = 8
+
+        presetSegmentedControl.translatesAutoresizingMaskIntoConstraints = false
+        presetSegmentedControl.segmentDistribution = .fillEqually
+        presetSegmentedControl.target = self
+        presetSegmentedControl.action = #selector(qualityPresetSegmentChanged(_:))
+
+        presetSpecLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        presetSpecLabel.textColor = .secondaryLabelColor
+        presetSpecLabel.preferredMaxLayoutWidth = SettingsLayout.contentWidth
+
+        presetDescLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+        presetDescLabel.textColor = .tertiaryLabelColor
+        presetDescLabel.preferredMaxLayoutWidth = SettingsLayout.contentWidth
+
+        let presetSummaryStack = NSStackView(views: [presetSpecLabel, presetDescLabel])
+        presetSummaryStack.orientation = .vertical
+        presetSummaryStack.alignment = .leading
+        presetSummaryStack.spacing = 3
+
+        // Section 2: Content Overlays
         effectCardsCheck.target = self
         effectCardsCheck.action = #selector(videoFlagChanged(_:))
+        hardSubCheck.target = self
+        hardSubCheck.action = #selector(videoFlagChanged(_:))
+
+        let overlaysStack = NSStackView(views: [effectCardsCheck, hardSubCheck])
+        overlaysStack.orientation = .vertical
+        overlaysStack.alignment = .leading
+        overlaysStack.spacing = 8
+
+        // Section 3: Collapsible Advanced Header
+        advancedDisclosureButton.bezelStyle = .disclosure
+        advancedDisclosureButton.setButtonType(.onOff)
+        advancedDisclosureButton.title = ""
+        advancedDisclosureButton.target = self
+        advancedDisclosureButton.action = #selector(toggleAdvancedSection(_:))
+
+        advancedToggleLabelButton.isBordered = false
+        advancedToggleLabelButton.alignment = .left
+        advancedToggleLabelButton.font = .systemFont(ofSize: 12.5, weight: .medium)
+        advancedToggleLabelButton.contentTintColor = .labelColor
+        advancedToggleLabelButton.target = self
+        advancedToggleLabelButton.action = #selector(toggleAdvancedSection(_:))
+
+        let advancedHeaderRow = NSStackView(views: [advancedDisclosureButton, advancedToggleLabelButton, makeFlexibleSpacer()])
+        advancedHeaderRow.orientation = .horizontal
+        advancedHeaderRow.alignment = .centerY
+        advancedHeaderRow.spacing = 6
+
+        // Advanced Controls
+        restorationCheck.target = self
+        restorationCheck.action = #selector(videoFlagChanged(_:))
 
         configurePopup(resolutionPopup)
         resolutionPopup.addItems(withTitles: ["", "", ""])
         resolutionPopup.target = self
         resolutionPopup.action = #selector(resolutionChanged(_:))
+
+        configurePopup(upscaleModelPopup)
+        upscaleModelPopup.addItems(withTitles: ["", ""])
+        upscaleModelPopup.target = self
+        upscaleModelPopup.action = #selector(upscaleModelChanged(_:))
+
+        configurePopup(chromaUpscalePopup)
+        chromaUpscalePopup.addItems(withTitles: ["", ""])
+        chromaUpscalePopup.target = self
+        chromaUpscalePopup.action = #selector(chromaUpscaleChanged(_:))
 
         configurePopup(precisionPopup)
         precisionPopup.addItems(withTitles: ["", ""])
@@ -1500,24 +1721,17 @@ private final class VideoEncodingSettingsViewController: NSViewController,
         resetPresetParamsButton.target = self
         resetPresetParamsButton.action = #selector(resetX265ParamsToPresetDefault(_:))
 
-        // Assemble Section 1: Video
-        let togglesStack = NSStackView(views: [
-            restorationCheck,
-            hardSubCheck,
-            effectCardsCheck,
-        ])
-        togglesStack.orientation = .vertical
-        togglesStack.alignment = .leading
-        togglesStack.spacing = 8
-
         let videoGrid = NSGridView(views: [
             [resolutionLabel, resolutionPopup],
+            [upscaleModelLabel, upscaleModelPopup],
+            [chromaUpscaleLabel, chromaUpscalePopup],
             [precisionLabel, precisionPopup],
         ])
         configureFormGrid(videoGrid)
-        precisionRow = videoGrid.row(at: 1)
+        modelRow = videoGrid.row(at: 1)
+        chromaRow = videoGrid.row(at: 2)
+        precisionRow = videoGrid.row(at: 3)
 
-        // Assemble Section 2: Encoding
         let encodingGrid = NSGridView(views: [
             [encoderLabel, encoderPopup],
             [crfLabel, crfRow],
@@ -1531,7 +1745,6 @@ private final class VideoEncodingSettingsViewController: NSViewController,
         vtHintRow?.yPlacement = .top
         vtHintRow?.topPadding = 0
 
-        // Assemble Dynamic Section 3: x265 Preset + Parameters
         let presetGrid = NSGridView(views: [
             [presetLabel, presetPopup],
         ])
@@ -1555,34 +1768,62 @@ private final class VideoEncodingSettingsViewController: NSViewController,
         x265SectionStack.addArrangedSubview(paramsHeaderRow)
         x265SectionStack.addArrangedSubview(paramsScrollView)
 
-        let sep = makeSeparator()
+        let innerSep = makeSeparator()
+        advancedContainerStack.translatesAutoresizingMaskIntoConstraints = false
+        advancedContainerStack.orientation = .vertical
+        advancedContainerStack.alignment = .leading
+        advancedContainerStack.spacing = 10
+        advancedContainerStack.detachesHiddenViews = true
+        advancedContainerStack.addArrangedSubview(restorationCheck)
+        advancedContainerStack.addArrangedSubview(videoGrid)
+        advancedContainerStack.addArrangedSubview(innerSep)
+        advancedContainerStack.addArrangedSubview(encodingSectionHeader)
+        advancedContainerStack.addArrangedSubview(encodingGrid)
+        advancedContainerStack.addArrangedSubview(x265SectionStack)
+        advancedContainerStack.setCustomSpacing(12, after: restorationCheck)
+        advancedContainerStack.setCustomSpacing(12, after: videoGrid)
+        advancedContainerStack.setCustomSpacing(12, after: innerSep)
+
+        let sep1 = makeSeparator()
+        let sep2 = makeSeparator()
 
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
         stack.detachesHiddenViews = true
-        stack.addArrangedSubview(videoSectionHeader)
-        stack.addArrangedSubview(togglesStack)
-        stack.addArrangedSubview(videoGrid)
-        stack.addArrangedSubview(sep)
-        stack.addArrangedSubview(encodingSectionHeader)
-        stack.addArrangedSubview(encodingGrid)
-        stack.addArrangedSubview(x265SectionStack)
-        stack.setCustomSpacing(12, after: togglesStack)
-        stack.setCustomSpacing(14, after: videoGrid)
-        stack.setCustomSpacing(14, after: sep)
+        stack.addArrangedSubview(presetHeaderRow)
+        stack.addArrangedSubview(presetSegmentedControl)
+        stack.addArrangedSubview(presetSummaryStack)
+        stack.addArrangedSubview(sep1)
+        stack.addArrangedSubview(overlaysSectionHeader)
+        stack.addArrangedSubview(overlaysStack)
+        stack.addArrangedSubview(sep2)
+        stack.addArrangedSubview(advancedHeaderRow)
+        stack.addArrangedSubview(advancedContainerStack)
+        stack.setCustomSpacing(8, after: presetSegmentedControl)
+        stack.setCustomSpacing(14, after: presetSummaryStack)
+        stack.setCustomSpacing(12, after: sep1)
+        stack.setCustomSpacing(14, after: overlaysStack)
+        stack.setCustomSpacing(12, after: sep2)
         root.addSubview(stack)
 
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: SettingsLayout.horizontalPadding),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -SettingsLayout.horizontalPadding),
             stack.topAnchor.constraint(equalTo: root.topAnchor, constant: SettingsLayout.verticalPadding),
-            videoGrid.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            sep.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            encodingGrid.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            presetHeaderRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            presetSegmentedControl.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            presetSummaryStack.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep1.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep2.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            advancedHeaderRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            advancedContainerStack.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            videoGrid.widthAnchor.constraint(equalTo: advancedContainerStack.widthAnchor),
+            innerSep.widthAnchor.constraint(equalTo: advancedContainerStack.widthAnchor),
+            encodingGrid.widthAnchor.constraint(equalTo: advancedContainerStack.widthAnchor),
             crfField.widthAnchor.constraint(equalToConstant: 64),
-            x265SectionStack.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            x265SectionStack.widthAnchor.constraint(equalTo: advancedContainerStack.widthAnchor),
             presetGrid.widthAnchor.constraint(equalTo: x265SectionStack.widthAnchor),
             paramsHeaderRow.widthAnchor.constraint(equalTo: x265SectionStack.widthAnchor),
             paramsScrollView.widthAnchor.constraint(equalTo: x265SectionStack.widthAnchor),
@@ -1596,8 +1837,7 @@ private final class VideoEncodingSettingsViewController: NSViewController,
 
     func fittedContentHeight() -> CGFloat {
         _ = view
-        view.setFrameSize(NSSize(width: SettingsLayout.windowWidth, height: max(view.frame.height, 300)))
-        view.layoutSubtreeIfNeeded()
+        stack.layoutSubtreeIfNeeded()
         return stack.fittingSize.height + (SettingsLayout.verticalPadding * 2)
     }
 
@@ -1605,13 +1845,23 @@ private final class VideoEncodingSettingsViewController: NSViewController,
         guard isViewLoaded else { return }
         let loc = store.localization
 
-        videoSectionHeader.stringValue = loc.gui("VIDEO_SECTION")
-        restorationCheck.title = loc.gui("APPLY_VAPOUR_SYNTH")
-        restorationCheck.toolTip = loc.gui("APPLY_VAPOUR_SYNTH_TIP")
-        hardSubCheck.title = loc.gui("HARD_SUB")
-        hardSubCheck.toolTip = loc.gui("HARD_SUB_TIP")
+        presetSectionHeader.stringValue = loc.gui("MAC_VIDEO_SECTION_PRESET")
+        customBadgeLabel.stringValue = loc.gui("MAC_VIDEO_PRESET_CUSTOM")
+        for (idx, preset) in VideoQualityPreset.selectablePresets.enumerated() {
+            presetSegmentedControl.setLabel(VideoQualityPresentation.title(for: preset, localization: loc), forSegment: idx)
+            presetSegmentedControl.setToolTip(VideoQualityPresentation.menuSubtitle(for: preset, localization: loc), forSegment: idx)
+        }
+
+        overlaysSectionHeader.stringValue = loc.gui("MAC_VIDEO_SECTION_OVERLAYS")
         effectCardsCheck.title = loc.gui("EFFECT_CARDS")
         effectCardsCheck.toolTip = loc.gui("EFFECT_CARDS_TIP")
+        hardSubCheck.title = loc.gui("HARD_SUB")
+        hardSubCheck.toolTip = loc.gui("HARD_SUB_TIP")
+
+        advancedToggleLabelButton.title = loc.gui("MAC_VIDEO_ADVANCED_TOGGLE")
+
+        restorationCheck.title = loc.gui("APPLY_VAPOUR_SYNTH")
+        restorationCheck.toolTip = loc.gui("APPLY_VAPOUR_SYNTH_TIP")
 
         resolutionLabel.stringValue = formLabelText(loc.gui("RESOLUTION"))
         resolutionPopup.toolTip = loc.gui("RESOLUTION_TIP")
@@ -1621,6 +1871,24 @@ private final class VideoEncodingSettingsViewController: NSViewController,
         resolutionPopup.item(at: 2)?.title = loc.gui("MAC_VIDEO_RES_2160P")
         if selectedRes >= 0 {
             resolutionPopup.selectItem(at: selectedRes)
+        }
+
+        upscaleModelLabel.stringValue = formLabelText(loc.gui("MAC_VIDEO_UPSCALE_MODEL"))
+        upscaleModelPopup.toolTip = loc.gui("MAC_VIDEO_UPSCALE_MODEL_TIP")
+        let selectedModel = upscaleModelPopup.indexOfSelectedItem
+        upscaleModelPopup.item(at: 0)?.title = loc.gui("MAC_VIDEO_MODEL_R8F64")
+        upscaleModelPopup.item(at: 1)?.title = loc.gui("MAC_VIDEO_MODEL_R16F96")
+        if selectedModel >= 0 {
+            upscaleModelPopup.selectItem(at: selectedModel)
+        }
+
+        chromaUpscaleLabel.stringValue = formLabelText(loc.gui("MAC_VIDEO_CHROMA_UPSCALE"))
+        chromaUpscalePopup.toolTip = loc.gui("MAC_VIDEO_CHROMA_UPSCALE_TIP")
+        let selectedChroma = chromaUpscalePopup.indexOfSelectedItem
+        chromaUpscalePopup.item(at: 0)?.title = loc.gui("MAC_VIDEO_CHROMA_LANCZOS3")
+        chromaUpscalePopup.item(at: 1)?.title = loc.gui("MAC_VIDEO_CHROMA_ARTCNN")
+        if selectedChroma >= 0 {
+            chromaUpscalePopup.selectItem(at: selectedChroma)
         }
 
         precisionLabel.stringValue = formLabelText(loc.gui("MAC_VIDEO_UPSCALE_PRECISION"))
@@ -1649,6 +1917,8 @@ private final class VideoEncodingSettingsViewController: NSViewController,
         paramsTitleLabel.stringValue = loc.gui("MAC_VIDEO_X265_PARAMS_LABEL")
         paramsTextView.toolTip = loc.gui("X265_PARAMS_TIP")
         resetPresetParamsButton.title = loc.gui("MAC_VIDEO_RESET_PRESET_DEFAULT")
+
+        updatePresetSummary(for: store.settings.options)
     }
 
     func flushPendingEdits() {
@@ -1657,15 +1927,59 @@ private final class VideoEncodingSettingsViewController: NSViewController,
         commitX265ParamsText()
     }
 
+    func setAdvancedExpanded(_ expanded: Bool, userInitiated: Bool) {
+        if userInitiated {
+            userToggledAdvancedManually = true
+        }
+        guard isAdvancedExpanded != expanded else { return }
+        isAdvancedExpanded = expanded
+        if isViewLoaded {
+            advancedDisclosureButton.state = expanded ? .on : .off
+            advancedContainerStack.isHidden = !expanded
+            onPreferredSizeDidChange?()
+        }
+    }
+
+    func selectPresetSegment(_ index: Int) {
+        guard isViewLoaded, index >= 0, index < VideoQualityPreset.selectablePresets.count else { return }
+        presetSegmentedControl.selectedSegment = index
+        qualityPresetSegmentChanged(presetSegmentedControl)
+    }
+
+    private func updatePresetSummary(for opts: RunOptions) {
+        let loc = store.localization
+        let preset = opts.videoQualityPreset
+        if let idx = VideoQualityPreset.selectablePresets.firstIndex(of: preset) {
+            presetSegmentedControl.selectedSegment = idx
+            customBadgeContainer.isHidden = true
+        } else {
+            presetSegmentedControl.selectedSegment = -1
+            customBadgeContainer.isHidden = false
+        }
+        presetSpecLabel.stringValue = VideoQualityPresentation.liveSpec(for: opts, localization: loc)
+        presetDescLabel.stringValue = VideoQualityPresentation.description(for: opts, localization: loc)
+    }
+
     func syncFromStore() {
         guard isViewLoaded else { return }
         isUpdatingControls = true
         defer { isUpdatingControls = false }
 
         let opts = store.settings.options
+        let prevAdvancedHidden = advancedContainerStack.isHidden
+        let prevModelHidden = modelRow?.isHidden ?? false
+        let prevChromaHidden = chromaRow?.isHidden ?? false
         let prevPrecisionHidden = precisionRow?.isHidden ?? false
         let prevVTHintHidden = vtHintRow?.isHidden ?? false
         let prevX265Hidden = x265SectionStack.isHidden
+
+        if opts.videoQualityPreset == .custom && !userToggledAdvancedManually {
+            isAdvancedExpanded = true
+        }
+        advancedDisclosureButton.state = isAdvancedExpanded ? .on : .off
+        advancedContainerStack.isHidden = !isAdvancedExpanded
+
+        updatePresetSummary(for: opts)
 
         restorationCheck.state = opts.applyRestoration ? .on : .off
         hardSubCheck.state = opts.hardSub ? .on : .off
@@ -1676,6 +1990,14 @@ private final class VideoEncodingSettingsViewController: NSViewController,
         case 2160: resolutionPopup.selectItem(at: 2)
         default: resolutionPopup.selectItem(at: 0)
         }
+        upscaleModelPopup.selectItem(at: opts.upscaleModel == .r16f96 ? 1 : 0)
+        upscaleModelPopup.isEnabled = opts.upscales
+        modelRow?.isHidden = !opts.upscales
+
+        chromaUpscalePopup.selectItem(at: opts.chromaUpscaleMode == .artcnnR8F64Chroma ? 1 : 0)
+        chromaUpscalePopup.isEnabled = opts.upscales
+        chromaRow?.isHidden = !opts.upscales
+
         precisionPopup.selectItem(at: opts.upscalePrecision == .fp16 ? 1 : 0)
         precisionPopup.isEnabled = opts.upscales
         precisionRow?.isHidden = !opts.upscales
@@ -1712,7 +2034,10 @@ private final class VideoEncodingSettingsViewController: NSViewController,
             paramsTextView.string = opts.x265ParamLines
         }
 
-        if prevPrecisionHidden != (precisionRow?.isHidden ?? false)
+        if prevAdvancedHidden != advancedContainerStack.isHidden
+            || prevModelHidden != (modelRow?.isHidden ?? false)
+            || prevChromaHidden != (chromaRow?.isHidden ?? false)
+            || prevPrecisionHidden != (precisionRow?.isHidden ?? false)
             || prevVTHintHidden != (vtHintRow?.isHidden ?? false)
             || prevX265Hidden != x265SectionStack.isHidden {
             onPreferredSizeDidChange?()
@@ -1729,6 +2054,7 @@ private final class VideoEncodingSettingsViewController: NSViewController,
     // MARK: - Strict Commit Handlers (NO 300ms Debounce!)
 
     private func commitCRFText() {
+        guard !isUpdatingControls else { return }
         let trimmed = crfField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if let parsed = Double(trimmed), parsed.isFinite {
             let clamped = min(max(parsed, RunOptions.minCRF), RunOptions.maxCRF)
@@ -1761,6 +2087,21 @@ private final class VideoEncodingSettingsViewController: NSViewController,
 
     // MARK: - Actions
 
+    @objc private func qualityPresetSegmentChanged(_ sender: NSSegmentedControl) {
+        let idx = sender.selectedSegment
+        guard idx >= 0, idx < VideoQualityPreset.selectablePresets.count else { return }
+        let chosen = VideoQualityPreset.selectablePresets[idx]
+        // Drop focus from CRF / x265 text editors cleanly without committing stale edits over the chosen preset.
+        isUpdatingControls = true
+        view.window?.makeFirstResponder(sender)
+        isUpdatingControls = false
+        store.updateSettings { $0.options.apply(chosen) }
+    }
+
+    @objc private func toggleAdvancedSection(_ sender: Any?) {
+        setAdvancedExpanded(!isAdvancedExpanded, userInitiated: true)
+    }
+
     @objc private func videoFlagChanged(_ sender: NSButton) {
         store.updateSettings { s in
             s.options.applyRestoration = (restorationCheck.state == .on)
@@ -1777,6 +2118,16 @@ private final class VideoEncodingSettingsViewController: NSViewController,
         default: height = nil
         }
         store.updateSettings { $0.options.upscaleHeight = height }
+    }
+
+    @objc private func upscaleModelChanged(_ sender: NSPopUpButton) {
+        let model: UpscaleModel = (sender.indexOfSelectedItem == 1) ? .r16f96 : .r8f64
+        store.updateSettings { $0.options.upscaleModel = model }
+    }
+
+    @objc private func chromaUpscaleChanged(_ sender: NSPopUpButton) {
+        let mode: ChromaUpscaleMode = (sender.indexOfSelectedItem == 1) ? .artcnnR8F64Chroma : .lanczos3
+        store.updateSettings { $0.options.chromaUpscaleMode = mode }
     }
 
     @objc private func precisionChanged(_ sender: NSPopUpButton) {
