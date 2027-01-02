@@ -106,7 +106,10 @@ public enum CLIArgumentParser {
       -vs, --vapoursynth               Apply native Metal video restoration and re-encode
       -hs, --hard-sub                  Burn default subtitle into video and re-encode
       -ec, --effect-cards              Render animated name cards when available
-      -up, --upscale <1440|2160>       Upscale video with ArtCNN R8F64 and re-encode
+      -up, --upscale <1440|2160>       Upscale video with ArtCNN and re-encode (disabled at 1080p)
+      --upscale-model <r8f64|r16f96>   Luma ArtCNN model when upscaling (default: r8f64)
+      --chroma-upscale <lanczos3|artcnn>
+                                       Chroma upscaling mode when upscaling (default: lanczos3)
       -crf, --crf <0..51>              x265 CRF quality value (default: 13)
       -preset, --preset <PRESET>       x265 preset (default: slow)
       -x265, --x265-params <PARAMS>    Custom colon-separated x265 parameters ("" for bare preset)
@@ -119,6 +122,11 @@ public enum CLIArgumentParser {
       --lang <LOCALE>                  Override output language (e.g. en-US, zh-CN, ja-JP)
       -v,  --version                   Display Charlotte's current version and exit
       -h,  --help                      Show this help message and exit
+
+    Recommended 4K Combinations:
+      Fast 4K:      -vs -up 2160 --encoder-mode videotoolbox
+      Balanced 4K:  -vs -up 2160 --chroma-upscale artcnn -preset medium
+      Archival 4K:  -vs -up 2160 --upscale-model r16f96 --chroma-upscale artcnn
     """
 
     /// Parses raw command-line arguments (excluding argv[0]).
@@ -140,6 +148,8 @@ public enum CLIArgumentParser {
         var hardSub = false
         var effectCards = false
         var upscaleHeight: Int?
+        var upscaleModel: UpscaleModel = .r8f64
+        var chromaUpscaleMode: ChromaUpscaleMode = .lanczos3
         var upscalePrecision: UpscalePrecision = .fp32
         var encoderMode: EncoderMode = .libx265
         var crf: Double?
@@ -272,6 +282,30 @@ public enum CLIArgumentParser {
                         throw CLIParseError.invalidChoice(flag: flag, value: raw, allowed: ["1440", "2160"])
                     }
                     upscaleHeight = h
+                case "--upscale-model":
+                    let raw = try takeValue(for: flag, inlineValue: inlineValue).lowercased()
+                    guard let parsed = UpscaleModel(rawValue: raw) else {
+                        throw CLIParseError.invalidChoice(
+                            flag: flag,
+                            value: raw,
+                            allowed: UpscaleModel.allCases.map(\.rawValue)
+                        )
+                    }
+                    upscaleModel = parsed
+                case "--chroma-upscale":
+                    let raw = try takeValue(for: flag, inlineValue: inlineValue).lowercased()
+                    switch raw {
+                    case "lanczos3", "lanczos":
+                        chromaUpscaleMode = .lanczos3
+                    case "artcnn", "artcnnr8f64chroma", "r8f64_chroma", "r8f64-chroma":
+                        chromaUpscaleMode = .artcnnR8F64Chroma
+                    default:
+                        throw CLIParseError.invalidChoice(
+                            flag: flag,
+                            value: raw,
+                            allowed: ["lanczos3", "artcnn"]
+                        )
+                    }
                 case "--upscale-precision":
                     let raw = try takeValue(for: flag, inlineValue: inlineValue).lowercased()
                     guard let parsed = UpscalePrecision(rawValue: raw) else {
@@ -349,6 +383,8 @@ public enum CLIArgumentParser {
             hardSub: hardSub,
             effectCards: effectCards,
             upscaleHeight: upscaleHeight,
+            upscaleModel: upscaleModel,
+            chromaUpscaleMode: chromaUpscaleMode,
             upscalePrecision: upscalePrecision,
             encoderMode: encoderMode,
             crf: crf,

@@ -537,4 +537,301 @@ struct ArtCNNUpscalerTests {
             #expect(try upscaler.finishDitherToContiguousYUV420P10(fromRestored) == fromRestoredFrame.contiguousData())
         }
     }
+
+    @Test func `51-layer R16F96 topology produces bit-exact zero-seam 2x2 and 3x3 tiling with 64px overlap and memory-aware auto policy`() async throws {
+        let context = try GPUContext()
+        let weights51 = SyntheticArtCNNFactory.makeCoupledLumaInitializers(blocks: 16, channels: 96)
+
+        let fullUpscaler = try ArtCNNUpscaler(
+            context: context,
+            initializers: weights51,
+            configuration: ArtCNNConfiguration(precision: .fp32, tiling: .disabled)
+        )
+        #expect(fullUpscaler.topology == ArtCNNTopology(
+            kind: .lumaDoubler,
+            inputChannels: 1,
+            outputChannels: 1,
+            residualBlocks: 16,
+            featureChannels: 96,
+            convLayerCount: 51
+        ))
+        #expect(fullUpscaler.topology.receptiveFieldRadius == 51)
+        #expect(fullUpscaler.topology.recommendedTileOverlap == 64)
+
+        let tiled2x2 = try ArtCNNUpscaler(
+            context: context,
+            initializers: weights51,
+            configuration: ArtCNNConfiguration(precision: .fp32, tiling: .tiled2x2(overlap: 64))
+        )
+        let tiled3x3 = try ArtCNNUpscaler(
+            context: context,
+            initializers: weights51,
+            configuration: ArtCNNConfiguration(precision: .fp32, tiling: .tiled(columns: 3, rows: 3, overlap: 64))
+        )
+        let tiledTooSmall = try ArtCNNUpscaler(
+            context: context,
+            initializers: weights51,
+            configuration: ArtCNNConfiguration(precision: .fp32, tiling: .tiled2x2(overlap: 32))
+        )
+        defer {
+            fullUpscaler.clearExecutableCache()
+            tiled2x2.clearExecutableCache()
+            tiled3x3.clearExecutableCache()
+            tiledTooSmall.clearExecutableCache()
+        }
+
+        // Verify zero-seam across both even (160x120) and odd (129x97) dimensions.
+        for (w, h) in [(160, 120), (129, 97)] {
+            let input = SyntheticArtCNNFactory.makeHighContrastLuma(width: w, height: h)
+            let fullOut = try await fullUpscaler.upscaleLumaRaw(input, width: w, height: h)
+            let out2x2 = try await tiled2x2.upscaleLumaRaw(input, width: w, height: h)
+            let out3x3 = try await tiled3x3.upscaleLumaRaw(input, width: w, height: h)
+            let outSmall = try await tiledTooSmall.upscaleLumaRaw(input, width: w, height: h)
+
+            var maxDiff2x2: Float = 0
+            var maxDiff3x3: Float = 0
+            var maxDiffSmall: Float = 0
+            for i in 0..<fullOut.count {
+                maxDiff2x2 = max(maxDiff2x2, abs(out2x2[i] - fullOut[i]))
+                maxDiff3x3 = max(maxDiff3x3, abs(out3x3[i] - fullOut[i]))
+                maxDiffSmall = max(maxDiffSmall, abs(outSmall[i] - fullOut[i]))
+            }
+            #expect(maxDiff2x2 < 1e-6)
+            #expect(maxDiff3x3 < 1e-6)
+            #expect(maxDiffSmall > 1e-4)
+        }
+
+        // Verify memory-aware auto tiling plan across 8 / 16 / 24 / 64 GiB unified memory budgets.
+        let giB: UInt64 = 1024 * 1024 * 1024
+        let ram8FP32 = try ArtCNNUpscaler(
+            context: try GPUContext(physicalMemoryBytes: 8 * giB),
+            initializers: weights51,
+            configuration: ArtCNNConfiguration(precision: .fp32, tiling: .auto)
+        )
+        let ram16FP32 = try ArtCNNUpscaler(
+            context: try GPUContext(physicalMemoryBytes: 16 * giB),
+            initializers: weights51,
+            configuration: ArtCNNConfiguration(precision: .fp32, tiling: .auto)
+        )
+        let ram24FP32 = try ArtCNNUpscaler(
+            context: try GPUContext(physicalMemoryBytes: 24 * giB),
+            initializers: weights51,
+            configuration: ArtCNNConfiguration(precision: .fp32, tiling: .auto)
+        )
+        let ram24FP16 = try ArtCNNUpscaler(
+            context: try GPUContext(physicalMemoryBytes: 24 * giB),
+            initializers: weights51,
+            configuration: ArtCNNConfiguration(precision: .fp16, tiling: .auto)
+        )
+        let ram64FP32 = try ArtCNNUpscaler(
+            context: try GPUContext(physicalMemoryBytes: 64 * giB),
+            initializers: weights51,
+            configuration: ArtCNNConfiguration(precision: .fp32, tiling: .auto)
+        )
+
+        #expect(ram8FP32.resolvedTilingPlan(width: 1920, height: 1080) == .tiled(columns: 3, rows: 3, overlap: 64))
+        #expect(ram16FP32.resolvedTilingPlan(width: 1920, height: 1080) == .tiled2x2(overlap: 64))
+        #expect(ram24FP32.resolvedTilingPlan(width: 1920, height: 1080) == .tiled2x2(overlap: 64))
+        #expect(ram24FP16.resolvedTilingPlan(width: 1920, height: 1080) == .fullFrame)
+        #expect(ram64FP32.resolvedTilingPlan(width: 1920, height: 1080) == .fullFrame)
+    }
+
+    @Test func `Chroma CNN 3-to-2 topology preserves SMPTE 170M colors, neutral gray, and zero-seam tiling across 1440p and 2160p`() async throws {
+        let context = try GPUContext()
+
+        // 1. Coupled 3->2 chroma raw inference: full-frame vs 2x2 (overlap 32) zero seam.
+        let coupledChromaWeights = SyntheticArtCNNFactory.makeCoupledChromaInitializers(blocks: 8, channels: 64)
+        let chromaFull = try ArtCNNUpscaler(
+            context: context,
+            initializers: coupledChromaWeights,
+            configuration: ArtCNNConfiguration(precision: .fp32, tiling: .disabled)
+        )
+        let chromaTiled32 = try ArtCNNUpscaler(
+            context: context,
+            initializers: coupledChromaWeights,
+            configuration: ArtCNNConfiguration(precision: .fp32, tiling: .tiled2x2(overlap: 32))
+        )
+        let chromaTiled4 = try ArtCNNUpscaler(
+            context: context,
+            initializers: coupledChromaWeights,
+            configuration: ArtCNNConfiguration(precision: .fp32, tiling: .tiled2x2(overlap: 4))
+        )
+        defer {
+            chromaFull.clearExecutableCache()
+            chromaTiled32.clearExecutableCache()
+            chromaTiled4.clearExecutableCache()
+        }
+
+        #expect(chromaFull.topology == ArtCNNTopology(
+            kind: .chromaReconstructor,
+            inputChannels: 3,
+            outputChannels: 2,
+            residualBlocks: 8,
+            featureChannels: 64,
+            convLayerCount: 27
+        ))
+        #expect(chromaFull.topology.scaleFactor == 1)
+        #expect(chromaFull.topology.recommendedTileOverlap == 32)
+
+        let w = 128, h = 96
+        let lumaPattern = SyntheticArtCNNFactory.makeHighContrastLuma(width: w, height: h)
+        var ycbcr = [Float](repeating: 0.5, count: w * h * 3)
+        for i in 0..<(w * h) {
+            ycbcr[i * 3 + 0] = lumaPattern[i]
+            ycbcr[i * 3 + 1] = 0.25 + 0.5 * lumaPattern[(i * 7) % (w * h)]
+            ycbcr[i * 3 + 2] = 0.75 - 0.5 * lumaPattern[(i * 11) % (w * h)]
+        }
+        let rawFull = try await chromaFull.reconstructChromaRaw(ycbcr, width: w, height: h)
+        let rawTiled32 = try await chromaTiled32.reconstructChromaRaw(ycbcr, width: w, height: h)
+        let rawTiled4 = try await chromaTiled4.reconstructChromaRaw(ycbcr, width: w, height: h)
+
+        var maxDiff32: Float = 0
+        var maxDiff4: Float = 0
+        for i in 0..<rawFull.count {
+            maxDiff32 = max(maxDiff32, abs(rawTiled32[i] - rawFull[i]))
+            maxDiff4 = max(maxDiff4, abs(rawTiled4[i] - rawFull[i]))
+        }
+        #expect(maxDiff32 < 1e-6)
+        #expect(maxDiff4 > 1e-4)
+
+        // 2. End-to-end paired Luma + Identity Chroma CNN: verify SMPTE 170M <-> BT.709 matrix round-trip,
+        //    neutral gray invariance, 8-bit/10-bit limited/full range, 1440p & 2160p, full-frame & tiled!
+        let lumaIdWeights = SyntheticArtCNNFactory.makeIdentityInitializers()
+        let chromaIdWeights = SyntheticArtCNNFactory.makeIdentityChromaInitializers()
+
+        for tiling in [ArtCNNTilingMode.disabled, ArtCNNTilingMode.tiled2x2(overlap: 32)] {
+            for precision in ArtCNNPrecision.allCases {
+                let cfg = ArtCNNConfiguration(precision: precision, tiling: tiling)
+                let chromaU = try ArtCNNUpscaler(context: context, initializers: chromaIdWeights, configuration: cfg)
+                let lumaU = try ArtCNNUpscaler(
+                    context: context,
+                    initializers: lumaIdWeights,
+                    configuration: cfg,
+                    chromaUpscaler: chromaU
+                )
+                defer { lumaU.clearExecutableCache() }
+
+                // Solid saturated SMPTE 170M limited-range color at 1.5x (1440p ratio) and 2x (2160p ratio).
+                for targetH in [72, 96] {
+                    let frame8 = try YUV420Frame.solid(
+                        width: 64, height: 48, format: .yuv420p8,
+                        y: 120, u: 90, v: 200, colorMetadata: .genshinDefault
+                    )
+                    let out = try await lumaU.upscale(frame: frame8, targetHeight: targetH)
+                    #expect(out.width == (64 * targetH) / 48)
+                    #expect(out.height == targetH)
+                    #expect(abs(Int(out.ySample(x: out.width / 2, y: out.height / 2)) - 480) <= 1)
+                    #expect(abs(Int(out.uSample(x: out.chromaWidth / 2, y: out.chromaHeight / 2)) - 360) <= 2)
+                    #expect(abs(Int(out.vSample(x: out.chromaWidth / 2, y: out.chromaHeight / 2)) - 800) <= 2)
+
+                    // Neutral gray must preserve exact 512 chroma midpoint across SMPTE 170M -> BT.709 -> SMPTE 170M!
+                    let grayFrame = try YUV420Frame.solid(
+                        width: 64, height: 48, format: .yuv420p10,
+                        y: 500, u: 512, v: 512, colorMetadata: .genshinDefault
+                    )
+                    let grayOut = try await lumaU.upscale(frame: grayFrame, targetHeight: targetH)
+                    #expect(grayOut.uSample(x: grayOut.chromaWidth / 2, y: grayOut.chromaHeight / 2) == 512)
+                    #expect(grayOut.vSample(x: grayOut.chromaWidth / 2, y: grayOut.chromaHeight / 2) == 512)
+                }
+            }
+        }
+
+        // 3. Invalid role pairings and malformed topologies must throw invalidArtCNNModel.
+        #expect(throws: CharlotteGPUError.self) {
+            _ = try ArtCNNUpscaler(
+                context: context,
+                initializers: lumaIdWeights,
+                chromaUpscaler: try ArtCNNUpscaler(context: context, initializers: lumaIdWeights)
+            )
+        }
+        await #expect(throws: CharlotteGPUError.self) {
+            _ = try await chromaFull.upscaleLumaRaw([Float](repeating: 0.5, count: 16), width: 4, height: 4)
+        }
+        var badLayerCount = SyntheticArtCNNFactory.makeIdentityInitializers()
+        badLayerCount["kernel_oih_27"] = SyntheticArtCNNFactory.makeTensor(
+            name: "kernel_oih_27", dims: [64, 64, 3, 3], values: [Float](repeating: 0, count: 64 * 64 * 9)
+        )
+        #expect(throws: CharlotteGPUError.self) {
+            _ = try ArtCNNUpscaler(context: context, initializers: badLayerCount)
+        }
+    }
+
+    @Test func `Real bundled ArtCNN R8F64, R16F96, and R8F64_Chroma ONNX models infer bit-accurately and zero-seam`() async throws {
+        // Locate repository App/Resources/Models relative to this test file.
+        var root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        var modelsDir: URL?
+        for _ in 0..<8 {
+            let candidate = root.appendingPathComponent("App/Resources/Models", isDirectory: true)
+            if FileManager.default.fileExists(atPath: candidate.appendingPathComponent("ArtCNN_R16F96.onnx").path) {
+                modelsDir = candidate
+                break
+            }
+            root = root.deletingLastPathComponent()
+        }
+        let dir = try #require(modelsDir, "App/Resources/Models with bundled ArtCNN v1.6.2 ONNX weights not found")
+        let r8URL = dir.appendingPathComponent("ArtCNN_R8F64.onnx")
+        let r16URL = dir.appendingPathComponent("ArtCNN_R16F96.onnx")
+        let chromaURL = dir.appendingPathComponent("ArtCNN_R8F64_Chroma.onnx")
+
+        let context = try GPUContext()
+        let r8 = try ArtCNNUpscaler(context: context, modelURL: r8URL, configuration: ArtCNNConfiguration(precision: .fp32, tiling: .disabled))
+        let r16Full = try ArtCNNUpscaler(context: context, modelURL: r16URL, configuration: ArtCNNConfiguration(precision: .fp32, tiling: .disabled))
+        let r16Tiled = try ArtCNNUpscaler(context: context, modelURL: r16URL, configuration: ArtCNNConfiguration(precision: .fp32, tiling: .tiled2x2(overlap: 64)))
+        let chromaFull = try ArtCNNUpscaler(context: context, modelURL: chromaURL, configuration: ArtCNNConfiguration(precision: .fp32, tiling: .disabled))
+        let chromaTiled = try ArtCNNUpscaler(context: context, modelURL: chromaURL, configuration: ArtCNNConfiguration(precision: .fp32, tiling: .tiled2x2(overlap: 32)))
+        defer {
+            r8.clearExecutableCache()
+            r16Full.clearExecutableCache()
+            r16Tiled.clearExecutableCache()
+            chromaFull.clearExecutableCache()
+            chromaTiled.clearExecutableCache()
+        }
+
+        #expect(r8.topology == ArtCNNTopology(kind: .lumaDoubler, inputChannels: 1, outputChannels: 1, residualBlocks: 8, featureChannels: 64, convLayerCount: 27))
+        #expect(r16Full.topology == ArtCNNTopology(kind: .lumaDoubler, inputChannels: 1, outputChannels: 1, residualBlocks: 16, featureChannels: 96, convLayerCount: 51))
+        #expect(chromaFull.topology == ArtCNNTopology(kind: .chromaReconstructor, inputChannels: 3, outputChannels: 2, residualBlocks: 8, featureChannels: 64, convLayerCount: 27))
+
+        // Verify real R16F96 zero-seam full-frame vs 2x2 (overlap 64) on high-contrast pattern.
+        let w = 128, h = 96
+        let luma = SyntheticArtCNNFactory.makeHighContrastLuma(width: w, height: h)
+        let r16FullOut = try await r16Full.upscaleLumaRaw(luma, width: w, height: h)
+        let r16TiledOut = try await r16Tiled.upscaleLumaRaw(luma, width: w, height: h)
+        var r16MaxDiff: Float = 0
+        for i in 0..<r16FullOut.count {
+            r16MaxDiff = max(r16MaxDiff, abs(r16FullOut[i] - r16TiledOut[i]))
+        }
+        #expect(r16MaxDiff < 1e-5)
+
+        // Verify real R8F64_Chroma zero-seam full-frame vs 2x2 (overlap 32).
+        var ycbcr = [Float](repeating: 0.5, count: w * h * 3)
+        for i in 0..<(w * h) {
+            ycbcr[i * 3 + 0] = luma[i]
+            ycbcr[i * 3 + 1] = 0.35 + 0.3 * luma[i]
+            ycbcr[i * 3 + 2] = 0.65 - 0.3 * luma[i]
+        }
+        let cFullOut = try await chromaFull.reconstructChromaRaw(ycbcr, width: w, height: h)
+        let cTiledOut = try await chromaTiled.reconstructChromaRaw(ycbcr, width: w, height: h)
+        var chromaMaxDiff: Float = 0
+        for i in 0..<cFullOut.count {
+            chromaMaxDiff = max(chromaMaxDiff, abs(cFullOut[i] - cTiledOut[i]))
+        }
+        #expect(chromaMaxDiff < 1e-5)
+
+        // End-to-end real R16F96 + R8F64_Chroma on solid SMPTE 170M frame -> 1440p & 2160p aspect targets.
+        let paired = try ArtCNNUpscaler(
+            context: context,
+            modelURL: r16URL,
+            configuration: ArtCNNConfiguration(precision: .fp32, tiling: .disabled),
+            chromaUpscaler: chromaFull
+        )
+        defer { paired.clearExecutableCache() }
+
+        let solid = try YUV420Frame.solid(width: 64, height: 48, format: .yuv420p8, y: 120, u: 90, v: 200)
+        for targetH in [72, 96] {
+            let out = try await paired.upscale(frame: solid, targetHeight: targetH)
+            #expect(abs(Int(out.ySample(x: out.width / 2, y: out.height / 2)) - 480) <= 3)
+            #expect(abs(Int(out.uSample(x: out.chromaWidth / 2, y: out.chromaHeight / 2)) - 360) <= 4)
+            #expect(abs(Int(out.vSample(x: out.chromaWidth / 2, y: out.chromaHeight / 2)) - 800) <= 4)
+        }
+    }
 }

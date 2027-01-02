@@ -1114,6 +1114,8 @@ public actor CutsceneEngine {
                         sourceVideoURL: videoURL,
                         applyRestoration: options.applyRestoration || cardJob != nil,
                         upscaleHeight: options.upscaleHeight,
+                        upscaleModel: options.upscaleModel,
+                        chromaUpscaleMode: options.chromaUpscaleMode,
                         upscalePrecision: options.upscalePrecision,
                         frameRange: nil,
                         cardOverlay: cardJob
@@ -1127,6 +1129,8 @@ public actor CutsceneEngine {
                         sourceVideoURL: videoURL,
                         applyRestoration: false,
                         upscaleHeight: nil,
+                        upscaleModel: options.upscaleModel,
+                        chromaUpscaleMode: options.chromaUpscaleMode,
                         upscalePrecision: options.upscalePrecision,
                         frameRange: nil,
                         cardOverlay: nil
@@ -1179,6 +1183,8 @@ public actor CutsceneEngine {
                     sourceVideoURL: videoURL,
                     applyRestoration: options.applyRestoration || cardJob != nil,
                     upscaleHeight: options.upscaleHeight,
+                    upscaleModel: options.upscaleModel,
+                    chromaUpscaleMode: options.chromaUpscaleMode,
                     upscalePrecision: options.upscalePrecision,
                     frameRange: nil,
                     cardOverlay: cardJob

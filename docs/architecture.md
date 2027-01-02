@@ -76,12 +76,17 @@ This document summarizes the architecture, component boundaries, media/GPU pipel
 - **USM Demuxing & Cracking**: Pure Swift implementation handling legacy and modern cipher generations, key catalog lookup, manual keys, and local key recovery.
 - **Subtitle Generation & Font Subsetting**: Converts community `.srt` cues into official-style `.ass` scripts and subsets only referenced glyphs from the user's local game fonts using `HarfBuzzSubset.xcframework` (no Python `uharfbuzz` dependency).
 
-### 4.2 Super-Resolution (`ArtCNN_R8F64` via Metal + `MPSGraph`)
-- **Direct Weight Loading**: Bundles the MIT-licensed `ArtCNN_R8F64.onnx` model (~3.5 MiB) and loads its 56 FP32 tensor initializers directly in Swift via a minimal protobuf reader — zero ONNX Runtime, zero Python, and zero CoreML conversion step.
-- **Execution Modes**:
-  - **Default (`FP32` on Metal/`MPSGraph`)**: Bit-accurate against upstream FP32 reference output, avoiding CoreML Neural Engine FP16 quantization corruption on 10-bit video.
-  - **Automatic Low-Memory Tiling**: On Macs with tighter unified memory budgets, tiles 1080p → 2160p inference into 2×2 tiles with **`32px` overlap** (matching the 27-layer `3×3` convolutional receptive field for bit-exact, zero-seam recombination).
+### 4.2 Super-Resolution (`ArtCNN` via Metal + `MPSGraph`)
+- **Direct Weight Loading**: Bundles the MIT-licensed `ArtCNN` `v1.6.2` weights (`ArtCNN_R8F64.onnx` ~3.5 MiB default, optional `ArtCNN_R16F96.onnx` ~15.6 MiB high-quality luma doubler, and optional `ArtCNN_R8F64_Chroma.onnx` ~3.5 MiB luma-guided chroma reconstructor) and infers each model's R-series topology directly in Swift via a minimal protobuf reader — zero ONNX Runtime, zero Python, and zero CoreML conversion step.
+- **Zero Neural Network at 1080p**: When upscaling is disabled (`1080p` source), all Luma and Chroma ArtCNN models are strictly bypassed, keeping lossless stream-copy (and keyframe-bounded card splicing) intact.
+- **Luma Execution Modes**:
+  - **Default (`ArtCNN_R8F64`, `FP32` on Metal/`MPSGraph`)**: Bit-accurate against upstream FP32 reference output, avoiding CoreML Neural Engine FP16 quantization corruption on 10-bit video.
+  - **Optional High-Quality Luma (`ArtCNN_R16F96`)**: 16 residual blocks / 96 channels (51 conv layers, ~4.4× compute vs `R8F64`) with `64px`-overlap tiling (`> 51px` receptive field) for zero-seam reconstruction.
+  - **Automatic Memory-Safe Tiling**: Automatically chooses full-frame, 2×2, or 3×3 tiling based on unified memory budget, model topology, and precision (`32px` overlap for 27-layer models; `64px` overlap for 51-layer `R16F96`).
   - **Optional `FP16` Fast Mode**: Opt-in GPU `FP16` path on `MPSGraph` for users prioritizing speed over strict FP32 tolerance.
+- **Chroma Upscaling Modes**:
+  - **Default (`Lanczos-3`)**: Async MPEG-2 left-sited Metal `Lanczos-3` overlapping with CPU luma dithering.
+  - **Optional Luma-Guided Chroma (`ArtCNN_R8F64_Chroma`)**: Runs at source 1080p resolution with `SMPTE 170M → BT.709` input matrix conversion, reconstructs 4:4:4 chroma guided by 1080p luma, rotates chroma back to `SMPTE 170M` via the exact `Y`-independent 2×2 inverse matrix, and resamples with phase-aligned MPEG-2 left siting to target 4:2:0 (`1280×720` for 1440p, `1920×1080` for 2160p).
 
 ### 4.3 Video Restoration & Encoding
 - **Metal Restoration Shaders**: Implements upstream's 16-bit restoration chain (`deblock_qed`, multi-scale Retinex/Prewitt detail mask, dual-pass `placebo_deband`, and 10-bit dithering) directly on Metal.
@@ -115,7 +120,7 @@ Contributors never compile FFmpeg or HarfBuzz locally. A dedicated GitHub Action
 
 | Asset | Storage Location | Source | Integrity & Policy |
 |---|---|---|---|
-| `ArtCNN_R8F64.onnx` (MIT) | Bundled in `Charlotte.app` | Upstream `ArtCNN` | Bundled (~3.5 MiB) so offline upscaling works immediately |
+| `ArtCNN_R8F64.onnx`, `ArtCNN_R16F96.onnx`, `ArtCNN_R8F64_Chroma.onnx` (MIT) | Bundled in `Charlotte.app` | Upstream `ArtCNN` (`v1.6.2`) | Bundled (~22.6 MiB total) so offline standard & high-quality upscaling work immediately |
 | `cards/data/*` (name-card textures, JSON, audio) | `~/Library/Application Support/Charlotte/` | Upstream `The-Steambird/charlotte` pinned archive | Downloaded on demand only when queued cutscenes use name cards; SHA-256 verified, path-traversal safe, atomic swap |
 | `keys.json` | `~/Library/Application Support/Charlotte/` | Upstream `The-Steambird/charlotte` | Fetched and cached on demand |
 | Community `Subtitle/` (`.srt`, 15 languages) | `~/Library/Application Support/Charlotte/` | Dimbreath GitLab + GitHub mirror fallback | Synced on demand |

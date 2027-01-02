@@ -5,16 +5,18 @@ import CharlotteMedia
 import Foundation
 import os
 
-/// Resolves the MIT-licensed `ArtCNN_R8F64.onnx` model weights for both `Charlotte.app`
-/// and standalone/embedded `charlotte-cli` invocations.
+/// Resolves bundled MIT-licensed ArtCNN `.onnx` weights (`ArtCNN_R8F64.onnx`, `ArtCNN_R16F96.onnx`,
+/// and `ArtCNN_R8F64_Chroma.onnx`) for both `Charlotte.app` and standalone/embedded `charlotte-cli` invocations.
 ///
 /// Resolution priority order:
-/// 1. `CHARLOTTE_MODEL_PATH` environment variable
-/// 2. `Bundle.main` resources (`Contents/Resources/Models/ArtCNN_R8F64.onnx` or `Contents/Resources/ArtCNN_R8F64.onnx`)
-/// 3. `<executableDirectory>/../Resources/Models/ArtCNN_R8F64.onnx` (handles `Contents/Helpers/charlotte-cli` inside `Charlotte.app`)
-/// 4. Repository `App/Resources/Models/ArtCNN_R8F64.onnx` (walking upward from executable directory and working directory)
+/// 1. Explicit environment override (`CHARLOTTE_MODEL_PATH` for luma models, `CHARLOTTE_CHROMA_MODEL_PATH` for chroma)
+/// 2. `Bundle.main` resources (`Contents/Resources/Models/<fileName>` or `Contents/Resources/<fileName>`)
+/// 3. `<executableDirectory>/../Resources/Models/<fileName>` (handles `Contents/Helpers/charlotte-cli` inside `Charlotte.app`)
+/// 4. Repository `App/Resources/Models/<fileName>` (walking upward from executable directory and working directory)
 public struct ArtCNNModelLocator: Sendable {
-    public static let defaultFileName = "ArtCNN_R8F64.onnx"
+    public static let defaultFileName = UpscaleModel.r8f64.fileName
+    public static let r16f96FileName = UpscaleModel.r16f96.fileName
+    public static let r8f64ChromaFileName = "ArtCNN_R8F64_Chroma.onnx"
 
     public let environment: [String: String]
     public let bundleResourceURL: URL?
@@ -45,18 +47,51 @@ public struct ArtCNNModelLocator: Sendable {
         self.workingDirectoryURL = workingDirectoryURL
     }
 
-    /// Convenience static lookup using the default process environment and `Bundle.main`.
+    /// Convenience static lookup for the default `ArtCNN_R8F64.onnx` model.
     public static func locate(
         bundle: Bundle = .main,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL? {
-        ArtCNNModelLocator(environment: environment, bundle: bundle).locate()
+        ArtCNNModelLocator(environment: environment, bundle: bundle).locate(model: .r8f64)
     }
 
-    /// Resolves the first existing `ArtCNN_R8F64.onnx` file according to the priority order, or `nil`.
+    /// Convenience static lookup for a specific luma ``UpscaleModel``.
+    public static func locate(
+        model: UpscaleModel,
+        bundle: Bundle = .main,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL? {
+        ArtCNNModelLocator(environment: environment, bundle: bundle).locate(model: model)
+    }
+
+    /// Convenience static lookup for the bundled `ArtCNN_R8F64_Chroma.onnx` model.
+    public static func locateChromaModel(
+        bundle: Bundle = .main,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL? {
+        ArtCNNModelLocator(environment: environment, bundle: bundle).locateChromaModel()
+    }
+
+    /// Resolves the default `ArtCNN_R8F64.onnx` file according to the priority order, or `nil`.
     public func locate() -> URL? {
-        // 1. Explicit CHARLOTTE_MODEL_PATH override.
-        if let raw = environment["CHARLOTTE_MODEL_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+        locate(model: .r8f64)
+    }
+
+    /// Resolves the `.onnx` file for `model` (`CHARLOTTE_MODEL_PATH` overrides any bundled model).
+    public func locate(model: UpscaleModel) -> URL? {
+        locate(fileName: model.fileName, environmentOverrideKey: "CHARLOTTE_MODEL_PATH")
+    }
+
+    /// Resolves `ArtCNN_R8F64_Chroma.onnx` (`CHARLOTTE_CHROMA_MODEL_PATH` overrides bundled chroma model).
+    public func locateChromaModel() -> URL? {
+        locate(fileName: Self.r8f64ChromaFileName, environmentOverrideKey: "CHARLOTTE_CHROMA_MODEL_PATH")
+    }
+
+    /// Resolves the first existing `fileName` according to the priority order, or `nil`.
+    public func locate(fileName: String, environmentOverrideKey: String? = nil) -> URL? {
+        // 1. Explicit environment variable override.
+        if let overrideKey = environmentOverrideKey,
+           let raw = environment[overrideKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty {
             let expanded = (raw as NSString).expandingTildeInPath
             let url = URL(fileURLWithPath: expanded, isDirectory: false)
@@ -65,14 +100,14 @@ public struct ArtCNNModelLocator: Sendable {
             }
         }
 
-        // 2. Main bundle Resources/Models/ArtCNN_R8F64.onnx or Resources/ArtCNN_R8F64.onnx.
+        // 2. Main bundle Resources/Models/<fileName> or Resources/<fileName>.
         if let resourceURL = bundleResourceURL {
             let candidates = [
                 resourceURL
                     .appendingPathComponent("Models", isDirectory: true)
-                    .appendingPathComponent(Self.defaultFileName, isDirectory: false),
+                    .appendingPathComponent(fileName, isDirectory: false),
                 resourceURL
-                    .appendingPathComponent(Self.defaultFileName, isDirectory: false),
+                    .appendingPathComponent(fileName, isDirectory: false),
             ]
             for candidate in candidates where Self.isRegularFile(at: candidate) {
                 return candidate.standardizedFileURL
@@ -86,27 +121,27 @@ public struct ArtCNNModelLocator: Sendable {
                     .deletingLastPathComponent()
                     .appendingPathComponent("Resources", isDirectory: true)
                     .appendingPathComponent("Models", isDirectory: true)
-                    .appendingPathComponent(Self.defaultFileName, isDirectory: false),
+                    .appendingPathComponent(fileName, isDirectory: false),
                 execDir
                     .deletingLastPathComponent()
                     .appendingPathComponent("Resources", isDirectory: true)
-                    .appendingPathComponent(Self.defaultFileName, isDirectory: false),
+                    .appendingPathComponent(fileName, isDirectory: false),
                 execDir
                     .appendingPathComponent("Models", isDirectory: true)
-                    .appendingPathComponent(Self.defaultFileName, isDirectory: false),
+                    .appendingPathComponent(fileName, isDirectory: false),
             ]
             for candidate in siblingCandidates where Self.isRegularFile(at: candidate) {
                 return candidate.standardizedFileURL
             }
         }
 
-        // 4. Repository App/Resources/Models/ArtCNN_R8F64.onnx (walking upward from executable and cwd).
+        // 4. Repository App/Resources/Models/<fileName> (walking upward from executable and cwd).
         var searchOrigins: [URL] = [workingDirectoryURL]
         if let execDir = executableURL?.deletingLastPathComponent() {
             searchOrigins.insert(execDir, at: 0)
         }
         for origin in searchOrigins {
-            if let found = Self.findRepoModel(startingAt: origin) {
+            if let found = Self.findRepoModel(fileName: fileName, startingAt: origin) {
                 return found
             }
         }
@@ -114,14 +149,14 @@ public struct ArtCNNModelLocator: Sendable {
         return nil
     }
 
-    private static func findRepoModel(startingAt startDirectory: URL) -> URL? {
+    private static func findRepoModel(fileName: String, startingAt startDirectory: URL) -> URL? {
         var current = startDirectory.standardizedFileURL
         for _ in 0..<8 {
             let candidate = current
                 .appendingPathComponent("App", isDirectory: true)
                 .appendingPathComponent("Resources", isDirectory: true)
                 .appendingPathComponent("Models", isDirectory: true)
-                .appendingPathComponent(Self.defaultFileName, isDirectory: false)
+                .appendingPathComponent(fileName, isDirectory: false)
             if isRegularFile(at: candidate) {
                 return candidate.standardizedFileURL
             }
@@ -179,32 +214,135 @@ public final class CharlotteGPUVideoProcessor: VideoFrameProcessing, Sendable {
         let payload: GPUStagePayload
     }
 
+    private struct UpscalerCacheKey: Hashable, Sendable {
+        let lumaPath: String
+        let chromaPath: String?
+        let configuration: ArtCNNConfiguration
+    }
+
+    private struct UpscalerCacheState {
+        var entries: [UpscalerCacheKey: ArtCNNUpscaler] = [:]
+        var lruOrder: [UpscalerCacheKey] = []
+    }
+
+    private static let maxCachedUpscalers = 4
+
     private let gpuContext: GPUContext
-    private let modelURL: URL?
+    private let modelLocator: ArtCNNModelLocator
+    private let lumaModelURLOverride: URL?
+    private let chromaModelURLOverride: URL?
     private let ffmpegRunner: FFmpegRunner
+    private let upscalerCache = OSAllocatedUnfairLock<UpscalerCacheState>(initialState: UpscalerCacheState())
 
     public init(
         gpuContext: GPUContext,
-        modelURL: URL? = CharlotteGPUVideoProcessor.locateBundledArtCNNModel(),
+        modelLocator: ArtCNNModelLocator = ArtCNNModelLocator(),
+        modelURL: URL? = nil,
+        chromaModelURL: URL? = nil,
         ffmpegRunner: FFmpegRunner
     ) {
         self.gpuContext = gpuContext
-        self.modelURL = modelURL
+        self.modelLocator = modelLocator
+        self.lumaModelURLOverride = modelURL
+        self.chromaModelURLOverride = chromaModelURL
         self.ffmpegRunner = ffmpegRunner
     }
 
-    /// Convenience initializer creating a default Apple Silicon `GPUContext` and locating `ArtCNN_R8F64.onnx`.
+    /// Convenience initializer creating a default Apple Silicon `GPUContext`.
     public convenience init(
-        modelURL: URL? = ArtCNNModelLocator.locate(),
+        modelLocator: ArtCNNModelLocator = ArtCNNModelLocator(),
+        modelURL: URL? = nil,
+        chromaModelURL: URL? = nil,
         ffmpegRunner: FFmpegRunner = FFmpegRunner()
     ) throws {
         let context = try GPUContext()
-        self.init(gpuContext: context, modelURL: modelURL, ffmpegRunner: ffmpegRunner)
+        self.init(
+            gpuContext: context,
+            modelLocator: modelLocator,
+            modelURL: modelURL,
+            chromaModelURL: chromaModelURL,
+            ffmpegRunner: ffmpegRunner
+        )
     }
 
     /// Resolves `ArtCNN_R8F64.onnx` via ``ArtCNNModelLocator``.
     public static func locateBundledArtCNNModel(bundle: Bundle = .main) -> URL? {
         ArtCNNModelLocator.locate(bundle: bundle)
+    }
+
+    private func resolveUpscaler(
+        model: UpscaleModel,
+        chromaMode: ChromaUpscaleMode,
+        precision: UpscalePrecision
+    ) throws -> ArtCNNUpscaler {
+        guard let resolvedLumaURL = lumaModelURLOverride ?? modelLocator.locate(model: model) else {
+            throw EngineError.gpuProcessorUnavailable(
+                reason: "\(model.fileName) model weights were not found. Set CHARLOTTE_MODEL_PATH or bundle \(model.fileName) in Resources/Models."
+            )
+        }
+
+        let resolvedChromaURL: URL?
+        switch chromaMode {
+        case .lanczos3:
+            resolvedChromaURL = nil
+        case .artcnnR8F64Chroma:
+            guard let foundChroma = chromaModelURLOverride ?? modelLocator.locateChromaModel() else {
+                throw EngineError.gpuProcessorUnavailable(
+                    reason: "\(ArtCNNModelLocator.r8f64ChromaFileName) model weights were not found. Set CHARLOTTE_CHROMA_MODEL_PATH or bundle \(ArtCNNModelLocator.r8f64ChromaFileName) in Resources/Models."
+                )
+            }
+            resolvedChromaURL = foundChroma
+        }
+
+        let artPrecision: ArtCNNPrecision = (precision == .fp16) ? .fp16 : .fp32
+        let config = ArtCNNConfiguration(precision: artPrecision, tiling: .auto)
+        let cacheKey = UpscalerCacheKey(
+            lumaPath: resolvedLumaURL.standardizedFileURL.path,
+            chromaPath: resolvedChromaURL?.standardizedFileURL.path,
+            configuration: config
+        )
+
+        if let cached = upscalerCache.withLock({ state -> ArtCNNUpscaler? in
+            guard let existing = state.entries[cacheKey] else { return nil }
+            if let idx = state.lruOrder.firstIndex(of: cacheKey) {
+                state.lruOrder.remove(at: idx)
+                state.lruOrder.append(cacheKey)
+            }
+            return existing
+        }) {
+            return cached
+        }
+
+        let chromaUpscaler: ArtCNNUpscaler?
+        if let resolvedChromaURL {
+            chromaUpscaler = try ArtCNNUpscaler(
+                context: gpuContext,
+                modelURL: resolvedChromaURL,
+                configuration: config
+            )
+        } else {
+            chromaUpscaler = nil
+        }
+
+        let built = try ArtCNNUpscaler(
+            context: gpuContext,
+            modelURL: resolvedLumaURL,
+            configuration: config,
+            chromaUpscaler: chromaUpscaler
+        )
+
+        upscalerCache.withLock { state in
+            if let idx = state.lruOrder.firstIndex(of: cacheKey) {
+                state.lruOrder.remove(at: idx)
+            }
+            state.entries[cacheKey] = built
+            state.lruOrder.append(cacheKey)
+            while state.lruOrder.count > Self.maxCachedUpscalers {
+                let evicted = state.lruOrder.removeFirst()
+                state.entries.removeValue(forKey: evicted)
+            }
+        }
+        return built
     }
 
     public func processVideo(
@@ -248,16 +386,14 @@ public final class CharlotteGPUVideoProcessor: VideoFrameProcessing, Sendable {
             ? MetalRestorationPipeline(context: gpuContext)
             : nil
 
+        // Strictly bypass ALL Luma and Chroma ArtCNN neural networks when not upscaling (1080p).
         let upscaler: ArtCNNUpscaler?
         if request.upscaleHeight != nil {
-            guard let modelURL else {
-                throw EngineError.gpuProcessorUnavailable(
-                    reason: "ArtCNN_R8F64.onnx model weights were not found. Set CHARLOTTE_MODEL_PATH or bundle ArtCNN_R8F64.onnx in Resources/Models."
-                )
-            }
-            let precision: ArtCNNPrecision = (request.upscalePrecision == .fp16) ? .fp16 : .fp32
-            let config = ArtCNNConfiguration(precision: precision, tiling: .auto)
-            upscaler = try ArtCNNUpscaler(context: gpuContext, modelURL: modelURL, configuration: config)
+            upscaler = try resolveUpscaler(
+                model: request.upscaleModel,
+                chromaMode: request.chromaUpscaleMode,
+                precision: request.upscalePrecision
+            )
         } else {
             upscaler = nil
         }

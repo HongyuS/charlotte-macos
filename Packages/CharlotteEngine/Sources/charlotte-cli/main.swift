@@ -134,9 +134,9 @@ struct CharlotteCLI {
         let paths = CharlottePaths.resolve(environment: env)
         let keysDatabase = KeysDatabase(paths: paths, manualKey: config.manualKey)
         let ffmpegRunner = FFmpegRunner(locator: FFmpegLocator(environment: env))
-        let modelURL = ArtCNNModelLocator(environment: env).locate()
+        let modelLocator = ArtCNNModelLocator(environment: env)
         let videoProcessor: (any VideoFrameProcessing)? = try? CharlotteGPUVideoProcessor(
-            modelURL: modelURL,
+            modelLocator: modelLocator,
             ffmpegRunner: ffmpegRunner
         )
         let engine = CutsceneEngine(

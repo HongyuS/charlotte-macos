@@ -395,6 +395,138 @@ struct RunOptionsAndSettingsTests {
         ])
     }
 
+    @Test
+    func `UpscaleModel and ChromaUpscaleMode preserve 1080p zero-NN invariant, CLI flags, and legacy JSON compatibility`() throws {
+        // 1. Persisting R16F96 + ArtCNN Chroma while resolution is 1080p (upscaleHeight == nil)
+        //    MUST NOT trigger re-encoding or emit upscale model CLI flags.
+        var options = RunOptions(
+            applyRestoration: false,
+            hardSub: false,
+            effectCards: true,
+            upscaleHeight: nil,
+            upscaleModel: .r16f96,
+            chromaUpscaleMode: .artcnnR8F64Chroma
+        )
+        #expect(!options.upscales)
+        #expect(!options.reencodes)
+        #expect(!options.toCLIArguments().contains("--upscale-model"))
+        #expect(!options.toCLIArguments().contains("--chroma-upscale"))
+
+        // 2. Enabling upscaling (2160p) emits non-default model flags cleanly.
+        options.upscaleHeight = 2160
+        #expect(options.upscales)
+        #expect(options.reencodes)
+        let cliArgs = options.toCLIArguments()
+        #expect(cliArgs.contains("--upscale-model"))
+        #expect(cliArgs.contains("r16f96"))
+        #expect(cliArgs.contains("--chroma-upscale"))
+        #expect(cliArgs.contains("artcnn"))
+
+        // 3. Round-trip Codable preserves both fields; legacy JSON without them defaults cleanly.
+        let encoded = try JSONEncoder().encode(options)
+        let decoded = try JSONDecoder().decode(RunOptions.self, from: encoded)
+        #expect(decoded.upscaleModel == .r16f96)
+        #expect(decoded.chromaUpscaleMode == .artcnnR8F64Chroma)
+
+        let legacyOptions = try JSONDecoder().decode(RunOptions.self, from: Data(#"{"upscaleHeight": 1440}"#.utf8))
+        #expect(legacyOptions.upscaleHeight == 1440)
+        #expect(legacyOptions.upscaleModel == .r8f64)
+        #expect(legacyOptions.chromaUpscaleMode == .lanczos3)
+    }
+
+    @Test
+    func `VideoQualityPreset derives accurately, preserves orthogonal flags, and detects custom tweaks`() {
+        var options = RunOptions()
+        // Factory default remains 1080p lossless.
+        #expect(options.videoQualityPreset == .originalLossless)
+        #expect(!options.reencodes)
+
+        // Set non-default orthogonal content/audio options that presets must NEVER overwrite.
+        options.hardSub = true
+        options.effectCards = false
+        options.defaultAudio = .zh
+        options.defaultSubtitle = .chs
+        options.audioCodec = .opus
+
+        // Fast 4K
+        options.apply(.fast4K)
+        #expect(options.videoQualityPreset == .fast4K)
+        #expect(options.applyRestoration == true)
+        #expect(options.upscaleHeight == 2160)
+        #expect(options.upscaleModel == .r8f64)
+        #expect(options.chromaUpscaleMode == .lanczos3)
+        #expect(options.upscalePrecision == .fp32)
+        #expect(options.encoderMode == .videoToolboxFast)
+        #expect(options.crf == nil)
+        #expect(options.hardSub == true)
+        #expect(options.effectCards == false)
+        #expect(options.defaultAudio == .zh)
+        #expect(options.defaultSubtitle == .chs)
+        #expect(options.audioCodec == .opus)
+
+        // Balanced 4K (uses x265 medium)
+        options.apply(.balanced4K)
+        #expect(options.videoQualityPreset == .balanced4K)
+        #expect(options.upscaleModel == .r8f64)
+        #expect(options.chromaUpscaleMode == .artcnnR8F64Chroma)
+        #expect(options.encoderMode == .libx265)
+        #expect(options.crf == nil && options.preset == .medium && options.x265Params == nil)
+        #expect(options.effectivePreset == .medium)
+        #expect(options.hardSub == true && options.effectCards == false)
+
+        // Switching Balanced 4K preset away from medium (e.g. slow) classifies as .custom.
+        var balancedTweaked = options
+        balancedTweaked.effectivePreset = .slow
+        #expect(balancedTweaked.videoQualityPreset == .custom)
+
+        // Archival 4K (retains x265 slow + x265Effort)
+        options.apply(.archival4K)
+        #expect(options.videoQualityPreset == .archival4K)
+        #expect(options.upscaleModel == .r16f96)
+        #expect(options.chromaUpscaleMode == .artcnnR8F64Chroma)
+        #expect(options.encoderMode == .libx265)
+        #expect(options.preset == nil && options.effectivePreset == .slow)
+
+        // Single-field deviations must immediately classify as .custom.
+        var tweaked = options
+        tweaked.upscalePrecision = .fp16
+        #expect(tweaked.videoQualityPreset == .custom)
+
+        tweaked = options
+        tweaked.upscaleHeight = 1440
+        #expect(tweaked.videoQualityPreset == .custom)
+
+        tweaked = options
+        tweaked.effectiveCRF = 15
+        #expect(tweaked.videoQualityPreset == .custom)
+
+        tweaked = options
+        tweaked.effectivePreset = .medium
+        #expect(tweaked.videoQualityPreset == .custom)
+
+        tweaked = options
+        tweaked.x265Params = "aq-mode=2"
+        #expect(tweaked.videoQualityPreset == .custom)
+
+        // Applying Balanced 4K clears leftover custom CRF / x265Params and sets preset to .medium.
+        tweaked.apply(.balanced4K)
+        #expect(tweaked.videoQualityPreset == .balanced4K)
+        #expect(tweaked.crf == nil && tweaked.preset == .medium && tweaked.x265Params == nil)
+
+        // Returning to Original 1080p clears restoration & upscale while preserving hardSub / effectCards.
+        tweaked.apply(.originalLossless)
+        #expect(tweaked.videoQualityPreset == .originalLossless)
+        #expect(tweaked.applyRestoration == false)
+        #expect(tweaked.upscaleHeight == nil)
+        #expect(tweaked.hardSub == true && tweaked.effectCards == false)
+
+        // CLI usage help lists the 3 recommended 4K flag combinations.
+        #expect(CLIArgumentParser.usageText.contains("Recommended 4K Combinations:"))
+        #expect(CLIArgumentParser.usageText.contains("-vs -up 2160 --encoder-mode videotoolbox"))
+        #expect(CLIArgumentParser.usageText.contains("-vs -up 2160 --chroma-upscale artcnn -preset medium"))
+        #expect(CLIArgumentParser.usageText.contains("-vs -up 2160 --upscale-model r16f96 --chroma-upscale artcnn"))
+    }
+
     private func makeTempDir() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("charlotte-settings-tests-\(UUID().uuidString)", isDirectory: true)

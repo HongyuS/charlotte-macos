@@ -230,6 +230,8 @@ public struct VideoProcessingRequest: Sendable, Equatable {
     public let sourceVideoURL: URL
     public let applyRestoration: Bool
     public let upscaleHeight: Int?
+    public let upscaleModel: UpscaleModel
+    public let chromaUpscaleMode: ChromaUpscaleMode
     public let upscalePrecision: UpscalePrecision
     public let frameRange: Range<Int>?
     public let cardOverlay: CardOverlayJob?
@@ -238,6 +240,8 @@ public struct VideoProcessingRequest: Sendable, Equatable {
         sourceVideoURL: URL,
         applyRestoration: Bool,
         upscaleHeight: Int?,
+        upscaleModel: UpscaleModel = .r8f64,
+        chromaUpscaleMode: ChromaUpscaleMode = .lanczos3,
         upscalePrecision: UpscalePrecision = .fp32,
         frameRange: Range<Int>? = nil,
         cardOverlay: CardOverlayJob? = nil
@@ -245,6 +249,8 @@ public struct VideoProcessingRequest: Sendable, Equatable {
         self.sourceVideoURL = sourceVideoURL
         self.applyRestoration = applyRestoration
         self.upscaleHeight = upscaleHeight
+        self.upscaleModel = upscaleModel
+        self.chromaUpscaleMode = chromaUpscaleMode
         self.upscalePrecision = upscalePrecision
         self.frameRange = frameRange
         self.cardOverlay = cardOverlay

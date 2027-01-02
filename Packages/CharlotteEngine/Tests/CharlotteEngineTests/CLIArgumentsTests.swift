@@ -32,6 +32,8 @@ struct CLIArgumentsTests {
                 "-hs",
                 "-ec",
                 "-up", "2160",
+                "--upscale-model", "R16F96",
+                "--chroma-upscale", "artcnn",
                 "-crf", "16.5",
                 "-preset", "Slower",
                 "-x265", "rd=6:aq-mode=3",
@@ -58,6 +60,8 @@ struct CLIArgumentsTests {
         #expect(config.options.hardSub)
         #expect(config.options.effectCards)
         #expect(config.options.upscaleHeight == 2160)
+        #expect(config.options.upscaleModel == .r16f96)
+        #expect(config.options.chromaUpscaleMode == .artcnnR8F64Chroma)
         #expect(config.options.upscalePrecision == .fp16)
         #expect(config.options.encoderMode == .videoToolboxFast)
         #expect(config.options.crf == 16.5)
@@ -99,6 +103,12 @@ struct CLIArgumentsTests {
         }
         #expect(throws: CLIParseError.self) {
             _ = try CLIArgumentParser.parse(arguments: ["--upscale", "720", "a.usm"], resolveInputsOnDisk: false)
+        }
+        #expect(throws: CLIParseError.self) {
+            _ = try CLIArgumentParser.parse(arguments: ["--upscale-model", "r32f128", "a.usm"], resolveInputsOnDisk: false)
+        }
+        #expect(throws: CLIParseError.self) {
+            _ = try CLIArgumentParser.parse(arguments: ["--chroma-upscale", "bicubic", "a.usm"], resolveInputsOnDisk: false)
         }
         #expect(throws: CLIParseError.unexpectedValue(flag: "--flat", value: "false")) {
             _ = try CLIArgumentParser.parse(arguments: ["--flat=false", "a.usm"], resolveInputsOnDisk: false)

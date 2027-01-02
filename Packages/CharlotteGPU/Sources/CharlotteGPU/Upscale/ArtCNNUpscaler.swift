@@ -15,22 +15,74 @@ public enum ArtCNNPrecision: String, Sendable, Equatable, Hashable, CaseIterable
     case fp16
 }
 
-/// Tiling policy for ``ArtCNNUpscaler`` to stay within unified memory limits on 8–16 GiB Macs.
+/// Architectural role of a loaded ArtCNN R-series ONNX model.
+public enum ArtCNNModelKind: String, Sendable, Equatable, Hashable {
+    /// 1-channel input -> 4-channel head + `DepthToSpace(2, DCR)` -> 2× luma super-resolution.
+    case lumaDoubler
+    /// 3-channel input `[Y, Cb, Cr]` -> 2-channel head `[Cb, Cr]` (no `DepthToSpace`) -> 1× chroma reconstruction.
+    case chromaReconstructor
+}
+
+/// Validated network topology inferred dynamically from an ArtCNN R-series ONNX model's initializers.
+public struct ArtCNNTopology: Sendable, Equatable, Hashable {
+    public let kind: ArtCNNModelKind
+    public let inputChannels: Int
+    public let outputChannels: Int
+    public let residualBlocks: Int
+    public let featureChannels: Int
+    public let convLayerCount: Int
+
+    /// Spatial upscaling factor (`2` for luma doublers, `1` for chroma reconstructors).
+    public var scaleFactor: Int {
+        kind == .lumaDoubler ? 2 : 1
+    }
+
+    /// Exact receptive field radius in pixels (`convLayerCount` 3×3 stride-1 conv layers).
+    public var receptiveFieldRadius: Int {
+        convLayerCount
+    }
+
+    /// Minimum 16-aligned tile overlap strictly exceeding `receptiveFieldRadius` for bit-exact zero-seam tiling
+    /// (`32` for 27-layer `R8F64` / `R8F64_Chroma`, `64` for 51-layer `R16F96`).
+    public var recommendedTileOverlap: Int {
+        ((receptiveFieldRadius + 16) / 16) * 16
+    }
+
+    public init(
+        kind: ArtCNNModelKind,
+        inputChannels: Int,
+        outputChannels: Int,
+        residualBlocks: Int,
+        featureChannels: Int,
+        convLayerCount: Int
+    ) {
+        self.kind = kind
+        self.inputChannels = inputChannels
+        self.outputChannels = outputChannels
+        self.residualBlocks = residualBlocks
+        self.featureChannels = featureChannels
+        self.convLayerCount = convLayerCount
+    }
+}
+
+/// Tiling policy for ``ArtCNNUpscaler`` to stay within unified memory limits across Apple Silicon Macs.
 public enum ArtCNNTilingMode: Sendable, Equatable, Hashable {
-    /// Automatically enables 2×2 tiling with `32px` overlap when system RAM is `<= lowMemoryThresholdBytes`
-    /// (default 16 GiB) and frame dimensions are at least `128x128`.
+    /// Automatically selects full-frame, 2×2, or 3×3 tiling with receptive-field-safe overlap
+    /// (`32px` for 27-layer models, `64px` for 51-layer `R16F96`) based on system RAM, model size, and precision.
     case auto
     /// Always runs full-frame inference in a single `MPSGraph` dispatch.
     case disabled
-    /// Splits inference into 2×2 tiles with the specified pixel overlap (`32` guarantees bit-exact zero seam).
+    /// Splits inference into 2×2 tiles with the specified pixel overlap (`32` for R8F64, `64` for R16F96).
     case tiled2x2(overlap: Int = 32)
+    /// Splits inference into `columns × rows` tiles with the specified pixel overlap.
+    case tiled(columns: Int, rows: Int, overlap: Int)
 }
 
 /// Configuration for ``ArtCNNUpscaler``.
 public struct ArtCNNConfiguration: Sendable, Equatable, Hashable {
     public var precision: ArtCNNPrecision
     public var tiling: ArtCNNTilingMode
-    /// Unified memory threshold below or equal to which `.auto` enables 2×2 `32px`-overlap tiling (default 16 GiB).
+    /// Unified memory threshold below or equal to which `.auto` enables tiling for standard 27-layer models (default 16 GiB).
     public var lowMemoryThresholdBytes: UInt64
 
     public init(
@@ -43,14 +95,100 @@ public struct ArtCNNConfiguration: Sendable, Equatable, Hashable {
         self.lowMemoryThresholdBytes = lowMemoryThresholdBytes
     }
 
-    /// Default bit-exact FP32 configuration with automatic 16 GiB 2×2 `32px`-overlap tiling.
+    /// Default bit-exact FP32 configuration with automatic memory- and receptive-field-aware tiling.
     public static let charlotteDefault = ArtCNNConfiguration()
 }
 
-/// Resolved execution plan describing whether a frame executes full-frame or 2×2 tiled.
+/// Resolved execution plan describing whether a frame executes full-frame or on a tiled grid.
 public enum ArtCNNResolvedTiling: Sendable, Equatable {
     case fullFrame
     case tiled2x2(overlap: Int)
+    case tiled(columns: Int, rows: Int, overlap: Int)
+
+    internal var gridParameters: (columns: Int, rows: Int, overlap: Int)? {
+        switch self {
+        case .fullFrame:
+            return nil
+        case let .tiled2x2(overlap):
+            return (2, 2, overlap)
+        case let .tiled(columns, rows, overlap):
+            return (columns, rows, overlap)
+        }
+    }
+}
+
+/// Pending asynchronous GPU work producing coherent 10-bit `U` and `V` buffers.
+internal enum ChromaPendingWork {
+    case none
+    case commandBuffer(any MTLCommandBuffer)
+    case mpsExecution(
+        mpsCommandBuffer: MPSCommandBuffer,
+        initialRootCB: any MTLCommandBuffer,
+        capturedError: OSAllocatedUnfairLock<String?>
+    )
+
+    func waitUntilCompleted() throws {
+        try autoreleasepool {
+            switch self {
+            case .none:
+                return
+            case let .commandBuffer(cb):
+                cb.waitUntilCompleted()
+                if let error = cb.error {
+                    throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaScale", reason: error.localizedDescription)
+                }
+                if cb.status == .error {
+                    throw CharlotteGPUError.executionFailed(
+                        stage: "ArtCNN.chromaScale",
+                        reason: "Chroma scaling command buffer finished with status .error."
+                    )
+                }
+            case let .mpsExecution(mpsCommandBuffer, initialRootCB, capturedError):
+                mpsCommandBuffer.waitUntilCompleted()
+                let finalRootCB = mpsCommandBuffer.rootCommandBuffer
+                if initialRootCB !== finalRootCB {
+                    initialRootCB.waitUntilCompleted()
+                    if let initError = initialRootCB.error {
+                        throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaCNN", reason: initError.localizedDescription)
+                    }
+                    if initialRootCB.status == .error {
+                        throw CharlotteGPUError.executionFailed(
+                            stage: "ArtCNN.chromaCNN",
+                            reason: "Initial chroma MPSCommandBuffer root finished with status .error."
+                        )
+                    }
+                }
+                if let errMsg = capturedError.withLock({ $0 }) {
+                    throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaCNN", reason: errMsg)
+                }
+                if let cbError = finalRootCB.error {
+                    throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaCNN", reason: cbError.localizedDescription)
+                }
+                if finalRootCB.status == .error {
+                    throw CharlotteGPUError.executionFailed(
+                        stage: "ArtCNN.chromaCNN",
+                        reason: "Chroma MPSCommandBuffer finished with status .error."
+                    )
+                }
+            }
+        }
+    }
+
+    func waitIgnoringErrors() {
+        autoreleasepool {
+            switch self {
+            case .none:
+                return
+            case let .commandBuffer(cb):
+                cb.waitUntilCompleted()
+            case let .mpsExecution(mpsCommandBuffer, initialRootCB, _):
+                mpsCommandBuffer.waitUntilCompleted()
+                if initialRootCB !== mpsCommandBuffer.rootCommandBuffer {
+                    initialRootCB.waitUntilCompleted()
+                }
+            }
+        }
+    }
 }
 
 /// GPU-phase output from ``ArtCNNUpscaler/upscaleGPUPhase(from:targetHeight:)`` or
@@ -58,7 +196,7 @@ public enum ArtCNNResolvedTiling: Sendable, Equatable {
 ///
 /// `lumaFP32Buf` is already completed and coherent for immediate CPU Floyd-Steinberg dithering via
 /// ``ArtCNNUpscaler/finishDitherToContiguousYUV420P10(_:)`` or ``ArtCNNUpscaler/finishDitherToFrame(_:)``,
-/// while `u10Buf` and `v10Buf` may still be completing asynchronously on the GPU so chroma scaling
+/// while `u10Buf` and `v10Buf` may still be completing asynchronously on the GPU so chroma processing
 /// overlaps with CPU luma dithering (and next-frame GPU work). Access coherent chroma buffers safely
 /// via ``completedChromaBuffers()`` (or after ``waitForChroma()``).
 public struct ArtCNNGPUOutput: @unchecked Sendable {
@@ -71,7 +209,7 @@ public struct ArtCNNGPUOutput: @unchecked Sendable {
     public let chromaHeight: Int
     public let colorMetadata: ColorMetadata
 
-    internal let chromaCommandBuffer: (any MTLCommandBuffer)?
+    internal let chromaPendingWork: ChromaPendingWork
 
     /// Expected byte length of the 10-bit luma (`Y`) plane (`width * height * 2`).
     public var lumaByteCount: Int { width * height * 2 }
@@ -82,34 +220,23 @@ public struct ArtCNNGPUOutput: @unchecked Sendable {
     /// Expected total contiguous `YUV420P10` byte length (`Y + U + V`).
     public var totalByteCount: Int { lumaByteCount + 2 * chromaByteCount }
 
-    /// Waits for the asynchronous GPU chroma scaling command buffer (if still in flight) and throws on GPU error.
+    /// Waits for the asynchronous GPU chroma command buffer (if still in flight) and throws on GPU error.
     public func waitForChroma() throws {
-        try autoreleasepool {
-            guard let cb = chromaCommandBuffer else { return }
-            cb.waitUntilCompleted()
-            if let error = cb.error {
-                throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaScale", reason: error.localizedDescription)
-            }
-            if cb.status == .error {
-                throw CharlotteGPUError.executionFailed(
-                    stage: "ArtCNN.chromaScale",
-                    reason: "Chroma scaling command buffer finished with status .error."
-                )
-            }
-        }
+        try chromaPendingWork.waitUntilCompleted()
     }
 
-    /// Waits for asynchronous GPU chroma scaling to complete and returns coherent 10-bit `U` and `V` buffers.
+    /// Waits for asynchronous GPU chroma processing to complete and returns coherent 10-bit `U` and `V` buffers.
     public func completedChromaBuffers() throws -> (u10: any MTLBuffer, v10: any MTLBuffer) {
         try waitForChroma()
         return (u10Buf, v10Buf)
     }
 }
 
-/// Native Apple Silicon `MPSGraph` implementation of `ArtCNN_R8F64` 2× luma super-resolution
-/// plus Lanczos-3 scaling, Floyd-Steinberg error-diffusion dithering, and chroma scaling (`vs/upscale.py`).
+/// Native Apple Silicon `MPSGraph` implementation of ArtCNN R-series super-resolution (`ArtCNN_R8F64`,
+/// `ArtCNN_R16F96`, and luma-guided `ArtCNN_R8F64_Chroma`) plus Lanczos-3 scaling, Floyd-Steinberg
+/// error-diffusion dithering, and MPEG-2 left-sited chroma scaling (`vs/upscale.py`).
 ///
-/// Loads the 56 FP32 initializers directly from `ArtCNN_R8F64.onnx` via ``CharlotteMedia/ONNXInitializerReader``
+/// Loads FP32 initializers directly from `.onnx` via ``CharlotteMedia/ONNXInitializerReader``
 /// (zero Python, zero ONNX Runtime, zero CoreML ANE) and executes in Full NHWC on a Metal 3 `MTLCommandQueue`.
 public final class ArtCNNUpscaler: @unchecked Sendable {
     private struct LayerWeights: Sendable {
@@ -130,7 +257,8 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         var srcHeight: UInt32
         var dstWidth: UInt32
         var dstHeight: UInt32
-        var sitingOffset: Float
+        var srcOffset: Float
+        var dstOffset: Float
     }
 
     private struct TileCopyParamsMetal {
@@ -142,6 +270,28 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         var dstY0: UInt32
         var copyWidth: UInt32
         var copyHeight: UInt32
+        var channels: UInt32
+    }
+
+    private struct ChromaCNNInputParamsMetal {
+        var lumaWidth: UInt32
+        var lumaHeight: UInt32
+        var chromaWidth: UInt32
+        var chromaHeight: UInt32
+        var ySrcOffset: UInt32
+        var uSrcOffset: UInt32
+        var vSrcOffset: UInt32
+        var yOffset: Float
+        var yScale: Float
+        var uvMidpoint: Float
+        var uvScale: Float
+        var convert601To709: UInt32
+    }
+
+    private struct ChromaCNNOutputParamsMetal {
+        var count: UInt32
+        var uvOutScale: Float
+        var convert709To601: UInt32
     }
 
     private struct ExecutableCacheState {
@@ -154,6 +304,10 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
 
     public let context: GPUContext
     public let configuration: ArtCNNConfiguration
+    /// Validated network topology inferred from the loaded ONNX initializers.
+    public let topology: ArtCNNTopology
+    /// Optional luma-guided chroma reconstructor (e.g. `ArtCNN_R8F64_Chroma`) paired with a luma doubler.
+    public let chromaUpscaler: ArtCNNUpscaler?
 
     private let layers: [LayerWeights]
     private let clipMin: Double
@@ -165,31 +319,39 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         executableCache.withLock { $0.entries.count }
     }
 
-    /// Releases all cached compiled `MPSGraphExecutable` objects.
+    /// Releases all cached compiled `MPSGraphExecutable` objects (including any attached chroma upscaler).
     public func clearExecutableCache() {
         autoreleasepool {
             executableCache.withLock {
                 $0.entries.removeAll(keepingCapacity: false)
                 $0.lruOrder.removeAll(keepingCapacity: false)
             }
+            chromaUpscaler?.clearExecutableCache()
         }
     }
 
-    /// Loads `ArtCNN_R8F64.onnx` directly from disk via ``ONNXInitializerReader``.
+    /// Loads an ArtCNN R-series `.onnx` model directly from disk via ``ONNXInitializerReader``.
     public convenience init(
         context: GPUContext,
         modelURL: URL,
-        configuration: ArtCNNConfiguration = .charlotteDefault
+        configuration: ArtCNNConfiguration = .charlotteDefault,
+        chromaUpscaler: ArtCNNUpscaler? = nil
     ) throws {
         let initializers = try ONNXInitializerReader.readInitializerMap(contentsOf: modelURL)
-        try self.init(context: context, initializers: initializers, configuration: configuration)
+        try self.init(
+            context: context,
+            initializers: initializers,
+            configuration: configuration,
+            chromaUpscaler: chromaUpscaler
+        )
     }
 
-    /// Loads `ArtCNN_R8F64.onnx` bytes directly from memory via ``ONNXInitializerReader``.
+    /// Loads an ArtCNN R-series `.onnx` model directly from memory via ``ONNXInitializerReader``.
     public convenience init(
         context: GPUContext,
         modelData: Data,
-        configuration: ArtCNNConfiguration = .charlotteDefault
+        configuration: ArtCNNConfiguration = .charlotteDefault,
+        chromaUpscaler: ArtCNNUpscaler? = nil
     ) throws {
         let list = try ONNXInitializerReader.readInitializers(from: modelData)
         var map: [String: ONNXTensor] = [:]
@@ -197,19 +359,95 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         for t in list {
             map[t.name] = t
         }
-        try self.init(context: context, initializers: map, configuration: configuration)
+        try self.init(
+            context: context,
+            initializers: map,
+            configuration: configuration,
+            chromaUpscaler: chromaUpscaler
+        )
     }
 
-    /// Initializes the upscaler from a validated map of the 56 `ArtCNN_R8F64` ONNX FP32 initializers.
+    /// Initializes the upscaler from a validated map of ArtCNN R-series ONNX FP32 initializers
+    /// (supports `R8F64`, `R16F96`, `R8F64_Chroma`, and any valid `R{B}F{F}` luma/chroma variant).
     public init(
         context: GPUContext,
         initializers: [String: ONNXTensor],
-        configuration: ArtCNNConfiguration = .charlotteDefault
+        configuration: ArtCNNConfiguration = .charlotteDefault,
+        chromaUpscaler: ArtCNNUpscaler? = nil
     ) throws {
-        var parsedLayers: [LayerWeights] = []
-        parsedLayers.reserveCapacity(27)
+        let prefix = "kernel_oih_"
+        var kernelIndices: [Int] = []
+        for key in initializers.keys where key.hasPrefix(prefix) {
+            let suffix = key.dropFirst(prefix.count)
+            guard let idx = Int(suffix), idx >= 0, String(idx) == suffix else {
+                throw CharlotteGPUError.invalidArtCNNModel(
+                    reason: "Malformed kernel initializer name '\(key)'."
+                )
+            }
+            kernelIndices.append(idx)
+        }
 
-        for i in 0..<27 {
+        guard let maxKernelIdx = kernelIndices.max() else {
+            throw CharlotteGPUError.invalidArtCNNModel(reason: "Missing weight initializer 'kernel_oih_0'.")
+        }
+        let convLayerCount = maxKernelIdx + 1
+        guard convLayerCount >= 6, (convLayerCount - 3) % 3 == 0 else {
+            throw CharlotteGPUError.invalidArtCNNModel(
+                reason: "Unsupported ArtCNN layer count \(convLayerCount); expected 3*B + 3 (>= 6)."
+            )
+        }
+        let residualBlocks = (convLayerCount - 3) / 3
+        guard (1...64).contains(residualBlocks) else {
+            throw CharlotteGPUError.invalidArtCNNModel(
+                reason: "Unsupported ArtCNN residual block count \(residualBlocks)."
+            )
+        }
+
+        guard let w0 = initializers["kernel_oih_0"] else {
+            throw CharlotteGPUError.invalidArtCNNModel(reason: "Missing weight initializer 'kernel_oih_0'.")
+        }
+        guard w0.dims.count == 4 else {
+            throw CharlotteGPUError.invalidArtCNNModel(
+                reason: "Weight 'kernel_oih_0' has rank \(w0.dims.count), expected 4."
+            )
+        }
+        let inputChannels = w0.dims[1]
+        let kind: ArtCNNModelKind
+        let headOutChannels: Int
+        let outputChannels: Int
+        switch inputChannels {
+        case 1:
+            kind = .lumaDoubler
+            headOutChannels = 4
+            outputChannels = 1
+        case 3:
+            kind = .chromaReconstructor
+            headOutChannels = 2
+            outputChannels = 2
+        default:
+            throw CharlotteGPUError.invalidArtCNNModel(
+                reason: "Unsupported ArtCNN input channel count \(inputChannels); expected 1 (luma) or 3 (chroma)."
+            )
+        }
+
+        guard let w1 = initializers["kernel_oih_1"] else {
+            throw CharlotteGPUError.invalidArtCNNModel(reason: "Missing weight initializer 'kernel_oih_1'.")
+        }
+        guard w1.dims.count == 4,
+              w1.dims[0] == w1.dims[1],
+              w1.dims[2] == 3,
+              w1.dims[3] == 3,
+              (8...256).contains(w1.dims[0]) else {
+            throw CharlotteGPUError.invalidArtCNNModel(
+                reason: "Weight 'kernel_oih_1' has invalid residual body dims \(w1.dims)."
+            )
+        }
+        let featureChannels = w1.dims[0]
+
+        var parsedLayers: [LayerWeights] = []
+        parsedLayers.reserveCapacity(convLayerCount)
+
+        for i in 0..<convLayerCount {
             let weightName = "kernel_oih_\(i)"
             let biasName = "const_\(2 * i + 1)"
 
@@ -223,14 +461,14 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
             let expectedWDims: [Int]
             let expectedBDims: [Int]
             if i == 0 {
-                expectedWDims = [64, 1, 3, 3]
-                expectedBDims = [64]
-            } else if i == 26 {
-                expectedWDims = [4, 64, 3, 3]
-                expectedBDims = [4]
+                expectedWDims = [featureChannels, inputChannels, 3, 3]
+                expectedBDims = [featureChannels]
+            } else if i == convLayerCount - 1 {
+                expectedWDims = [headOutChannels, featureChannels, 3, 3]
+                expectedBDims = [headOutChannels]
             } else {
-                expectedWDims = [64, 64, 3, 3]
-                expectedBDims = [64]
+                expectedWDims = [featureChannels, featureChannels, 3, 3]
+                expectedBDims = [featureChannels]
             }
 
             guard wTensor.dims == expectedWDims else {
@@ -252,28 +490,75 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
             ))
         }
 
+        let clipMinName = "const_\(2 * convLayerCount)"
+        let clipMaxName = "const_\(2 * convLayerCount + 1)"
+
         let resolvedMin: Double
-        if let minTensor = initializers["const_54"], let val = minTensor.floatValues.first {
+        if let minTensor = initializers[clipMinName] {
+            guard minTensor.dims.isEmpty, let val = minTensor.floatValues.first else {
+                throw CharlotteGPUError.invalidArtCNNModel(
+                    reason: "Clip min initializer '\(clipMinName)' must be a scalar float."
+                )
+            }
             resolvedMin = Double(val)
         } else {
             resolvedMin = 0.0
         }
 
         let resolvedMax: Double
-        if let maxTensor = initializers["const_55"], let val = maxTensor.floatValues.first {
+        if let maxTensor = initializers[clipMaxName] {
+            guard maxTensor.dims.isEmpty, let val = maxTensor.floatValues.first else {
+                throw CharlotteGPUError.invalidArtCNNModel(
+                    reason: "Clip max initializer '\(clipMaxName)' must be a scalar float."
+                )
+            }
             resolvedMax = Double(val)
         } else {
             resolvedMax = 1.0
         }
 
+        guard resolvedMin < resolvedMax else {
+            throw CharlotteGPUError.invalidArtCNNModel(
+                reason: "Invalid clip bounds [\(resolvedMin), \(resolvedMax)]."
+            )
+        }
+
+        if let chromaUpscaler {
+            guard kind == .lumaDoubler else {
+                throw CharlotteGPUError.invalidArtCNNModel(
+                    reason: "Only a luma doubler ArtCNN model may attach a chromaUpscaler."
+                )
+            }
+            guard chromaUpscaler.topology.kind == .chromaReconstructor else {
+                throw CharlotteGPUError.invalidArtCNNModel(
+                    reason: "Attached chromaUpscaler must be a 3->2 chroma reconstructor model."
+                )
+            }
+            guard chromaUpscaler.context.device === context.device else {
+                throw CharlotteGPUError.invalidArtCNNModel(
+                    reason: "Attached chromaUpscaler belongs to a different MTLDevice."
+                )
+            }
+        }
+
         self.context = context
         self.configuration = configuration
+        self.topology = ArtCNNTopology(
+            kind: kind,
+            inputChannels: inputChannels,
+            outputChannels: outputChannels,
+            residualBlocks: residualBlocks,
+            featureChannels: featureChannels,
+            convLayerCount: convLayerCount
+        )
+        self.chromaUpscaler = chromaUpscaler
         self.layers = parsedLayers
         self.clipMin = resolvedMin
         self.clipMax = resolvedMax
     }
 
-    /// Resolves whether a frame of `(width, height)` will execute full-frame or 2×2 tiled under the current configuration.
+    /// Resolves whether a frame of `(width, height)` will execute full-frame or on a tiled grid
+    /// under the current configuration and model topology.
     public func resolvedTilingPlan(width: Int, height: Int) -> ArtCNNResolvedTiling {
         switch configuration.tiling {
         case .disabled:
@@ -284,15 +569,48 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
                 return .tiled2x2(overlap: clamped)
             }
             return .fullFrame
+        case let .tiled(columns, rows, overlap):
+            let c = max(1, columns)
+            let r = max(1, rows)
+            let clamped = max(0, overlap)
+            if (c == 1 && r == 1) || width < c * 2 || height < r * 2 {
+                return .fullFrame
+            }
+            if c == 2 && r == 2 {
+                return .tiled2x2(overlap: clamped)
+            }
+            return .tiled(columns: c, rows: r, overlap: clamped)
         case .auto:
-            if context.physicalMemoryBytes <= configuration.lowMemoryThresholdBytes && width >= 128 && height >= 128 {
-                return .tiled2x2(overlap: 32)
+            guard width >= 128 && height >= 128 else {
+                return .fullFrame
+            }
+            let overlap = topology.recommendedTileOverlap
+            let isHeavyModel = (topology.featureChannels > 64 || topology.convLayerCount > 30)
+            if !isHeavyModel {
+                if context.physicalMemoryBytes <= configuration.lowMemoryThresholdBytes {
+                    return .tiled2x2(overlap: overlap)
+                }
+                return .fullFrame
+            }
+
+            // Heavy deep/wide models (e.g. R16F96: 51 layers, 96 channels -> ~759 MiB per FP32 featmap at 1080p)
+            // use stricter unified memory thresholds to stay comfortably clear of Jetsam / libx265 frame pools.
+            let ultraLowThreshold: UInt64 = min(configuration.lowMemoryThresholdBytes, 12 * 1024 * 1024 * 1024)
+            let heavyFP32Threshold: UInt64 = max(configuration.lowMemoryThresholdBytes, 24 * 1024 * 1024 * 1024)
+            if context.physicalMemoryBytes <= ultraLowThreshold {
+                return .tiled(columns: 3, rows: 3, overlap: overlap)
+            }
+            if configuration.precision == .fp32 && context.physicalMemoryBytes <= heavyFP32Threshold {
+                return .tiled2x2(overlap: overlap)
+            }
+            if configuration.precision == .fp16 && context.physicalMemoryBytes <= configuration.lowMemoryThresholdBytes {
+                return .tiled2x2(overlap: overlap)
             }
             return .fullFrame
         }
     }
 
-    /// Runs raw 2× `ArtCNN_R8F64` super-resolution on a single-plane FP32 luma image `[0, 1]` of size `(width, height)`.
+    /// Runs raw 2× luma super-resolution on a single-plane FP32 luma image `[0, 1]` of size `(width, height)`.
     ///
     /// - Returns: Row-major FP32 luma output of size `(width * 2) * (height * 2)` clamped to `[clipMin, clipMax]`.
     public func upscaleLumaRaw(
@@ -302,6 +620,11 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
     ) async throws -> [Float] {
         try autoreleasepool {
             try Task.checkCancellation()
+            guard topology.kind == .lumaDoubler else {
+                throw CharlotteGPUError.invalidArtCNNModel(
+                    reason: "upscaleLumaRaw requires a 1->4 luma doubler ArtCNN model."
+                )
+            }
             guard width > 0, height > 0 else {
                 throw CharlotteGPUError.invalidFrameDimensions(
                     width: width,
@@ -332,6 +655,57 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
             )
 
             let outCount = (width * 2) * (height * 2)
+            var outFP32 = [Float](repeating: 0, count: outCount)
+            let ptr = outBuf.contents().assumingMemoryBound(to: Float.self)
+            outFP32.withUnsafeMutableBufferPointer { dst in
+                dst.baseAddress?.update(from: ptr, count: outCount)
+            }
+            return outFP32
+        }
+    }
+
+    /// Runs raw 1× luma-guided chroma reconstruction on an interleaved NHWC FP32 `[Y, Cb, Cr]` image `[0, 1]`
+    /// of size `(width, height)` (`width * height * 3` floats).
+    ///
+    /// - Returns: Interleaved NHWC FP32 `[Cb, Cr]` output of size `width * height * 2` clamped to `[clipMin, clipMax]`.
+    public func reconstructChromaRaw(
+        _ ycbcrInterleaved: [Float],
+        width: Int,
+        height: Int
+    ) async throws -> [Float] {
+        try autoreleasepool {
+            try Task.checkCancellation()
+            guard topology.kind == .chromaReconstructor else {
+                throw CharlotteGPUError.invalidArtCNNModel(
+                    reason: "reconstructChromaRaw requires a 3->2 chroma reconstructor ArtCNN model."
+                )
+            }
+            guard width > 0, height > 0 else {
+                throw CharlotteGPUError.invalidFrameDimensions(
+                    width: width,
+                    height: height,
+                    reason: "ArtCNN chroma input dimensions must be positive."
+                )
+            }
+            let expectedIn = width * height * 3
+            guard ycbcrInterleaved.count == expectedIn else {
+                throw CharlotteGPUError.invalidPlaneSize(
+                    plane: "ChromaYCbCrFP32",
+                    expected: expectedIn,
+                    actual: ycbcrInterleaved.count
+                )
+            }
+
+            let inBytes = expectedIn * MemoryLayout<Float>.size
+            let inF32Buf = try context.makeSharedBuffer(length: inBytes)
+            ycbcrInterleaved.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    inF32Buf.contents().copyMemory(from: base, byteCount: inBytes)
+                }
+            }
+
+            let outBuf = try runRawChromaPipeline(inF32Buf: inF32Buf, width: width, height: height)
+            let outCount = width * height * 2
             var outFP32 = [Float](repeating: 0, count: outCount)
             let ptr = outBuf.contents().assumingMemoryBound(to: Float.self)
             outFP32.withUnsafeMutableBufferPointer { dst in
@@ -527,7 +901,7 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         }
     }
 
-    // MARK: - Zero-Copy GPU Execution, 2x2 Tiling & Async Chroma Scaling
+    // MARK: - Zero-Copy GPU Execution, Grid Tiling & Async Chroma Scaling / Reconstruction
 
     private enum LumaInputSource {
         case integerPlane(buffer: any MTLBuffer, elemOffset: Int, format: YUVPixelFormat, range: ColorRange)
@@ -535,12 +909,16 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
     }
 
     private struct ChromaSubmissionPlan {
+        let ySrcBuf: any MTLBuffer
+        let yElemOffset: Int
         let uSrcBuf: any MTLBuffer
         let uElemOffset: Int
         let vSrcBuf: any MTLBuffer
         let vElemOffset: Int
         let format: YUVPixelFormat
-        let range: ColorRange
+        let colorMetadata: ColorMetadata
+        let srcWidth: Int
+        let srcHeight: Int
         let srcChromaW: Int
         let srcChromaH: Int
         let dstChromaW: Int
@@ -550,7 +928,7 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
     private struct ChromaSubmittedState {
         let u10Buf: any MTLBuffer
         let v10Buf: any MTLBuffer
-        let commandBuffer: any MTLCommandBuffer
+        let pendingWork: ChromaPendingWork
     }
 
     private func upscaleGPUPhaseCore(
@@ -568,6 +946,11 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         priorRestored: RestoredGPUBuffers?
     ) throws -> ArtCNNGPUOutput {
         try Task.checkCancellation()
+        guard topology.kind == .lumaDoubler else {
+            throw CharlotteGPUError.invalidArtCNNModel(
+                reason: "upscaleGPUPhase requires a 1->4 luma doubler ArtCNN model."
+            )
+        }
         guard targetHeight > 0 else {
             throw CharlotteGPUError.invalidTargetHeight(targetHeight)
         }
@@ -586,12 +969,16 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         let dstChromaH = (targetHeight + 1) / 2
 
         let chromaPlan = ChromaSubmissionPlan(
+            ySrcBuf: ySrcBuf,
+            yElemOffset: yElemOffset,
             uSrcBuf: uSrcBuf,
             uElemOffset: uElemOffset,
             vSrcBuf: vSrcBuf,
             vElemOffset: vElemOffset,
             format: srcFormat,
-            range: colorMetadata.range,
+            colorMetadata: colorMetadata,
+            srcWidth: srcWidth,
+            srcHeight: srcHeight,
             srcChromaW: srcChromaW,
             srcChromaH: srcChromaH,
             dstChromaW: dstChromaW,
@@ -599,6 +986,20 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         )
 
         var chromaState: ChromaSubmittedState?
+        let useChromaCNN = (chromaUpscaler != nil)
+        let chromaUsesTiledCNN: Bool
+        if let chromaUpscaler {
+            chromaUsesTiledCNN = (chromaUpscaler.resolvedTilingPlan(width: srcWidth, height: srcHeight) != .fullFrame)
+        } else {
+            chromaUsesTiledCNN = false
+        }
+
+        // For lightweight Lanczos-3 chroma, enqueue immediately after Luma commits on the same queue.
+        // For heavy MPSGraph Chroma CNN:
+        // - Full-frame: wait for Luma first so Metal does not coalesce both MPSGraph dispatches before
+        //   unblocking luma readback, then commit Chroma CNN asynchronously so CPU Floyd-Steinberg
+        //   dithering overlaps cleanly with GPU Chroma CNN.
+        // - Tiled (low-RAM Macs): run synchronously tile-by-tile after Luma frees its private intermediates.
         let lumaFP32Buf = try runArtCNNLumaPipeline(
             inputSource: .integerPlane(
                 buffer: ySrcBuf,
@@ -611,12 +1012,20 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
             targetWidth: targetWidth,
             targetHeight: targetHeight,
             priorRestored: priorRestored,
-            chromaSubmission: {
+            chromaSubmission: useChromaCNN ? nil : {
                 let submitted = try self.submitChromaScaleTo10Bit(plan: chromaPlan)
                 chromaState = submitted
-                return submitted.commandBuffer
+                return submitted.pendingWork
             }
         )
+
+        if let chromaUpscaler {
+            if chromaUsesTiledCNN {
+                chromaState = try chromaUpscaler.runTiledChromaCNNSync(plan: chromaPlan)
+            } else {
+                chromaState = try chromaUpscaler.submitFullFrameChromaCNNAsync(plan: chromaPlan)
+            }
+        }
 
         guard let submittedChroma = chromaState else {
             throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaScale", reason: "Chroma scaling was not submitted.")
@@ -631,7 +1040,7 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
             chromaWidth: dstChromaW,
             chromaHeight: dstChromaH,
             colorMetadata: colorMetadata,
-            chromaCommandBuffer: submittedChroma.commandBuffer
+            chromaPendingWork: submittedChroma.pendingWork
         )
     }
 
@@ -642,31 +1051,53 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         targetWidth: Int,
         targetHeight: Int,
         priorRestored: RestoredGPUBuffers?,
-        chromaSubmission: (() throws -> any MTLCommandBuffer)?
+        chromaSubmission: (() throws -> ChromaPendingWork)?
     ) throws -> any MTLBuffer {
-        switch resolvedTilingPlan(width: srcWidth, height: srcHeight) {
-        case .fullFrame:
-            return try runFullFrameGPU(
+        if let grid = resolvedTilingPlan(width: srcWidth, height: srcHeight).gridParameters {
+            return try runTiledGridGPU(
                 inputSource: inputSource,
                 srcWidth: srcWidth,
                 srcHeight: srcHeight,
                 targetWidth: targetWidth,
                 targetHeight: targetHeight,
-                priorRestored: priorRestored,
-                chromaSubmission: chromaSubmission
-            )
-        case let .tiled2x2(overlap):
-            return try runTiled2x2GPU(
-                inputSource: inputSource,
-                srcWidth: srcWidth,
-                srcHeight: srcHeight,
-                targetWidth: targetWidth,
-                targetHeight: targetHeight,
-                overlap: overlap,
+                columns: grid.columns,
+                rows: grid.rows,
+                overlap: grid.overlap,
                 priorRestored: priorRestored,
                 chromaSubmission: chromaSubmission
             )
         }
+        return try runFullFrameGPU(
+            inputSource: inputSource,
+            srcWidth: srcWidth,
+            srcHeight: srcHeight,
+            targetWidth: targetWidth,
+            targetHeight: targetHeight,
+            priorRestored: priorRestored,
+            chromaSubmission: chromaSubmission
+        )
+    }
+
+    private static func makeTileRegions(
+        width: Int,
+        height: Int,
+        columns: Int,
+        rows: Int
+    ) -> [(x0: Int, x1: Int, y0: Int, y1: Int)] {
+        var regions: [(x0: Int, x1: Int, y0: Int, y1: Int)] = []
+        regions.reserveCapacity(columns * rows)
+        for row in 0..<rows {
+            let y0 = (height * row) / rows
+            let y1 = (height * (row + 1)) / rows
+            guard y1 > y0 else { continue }
+            for col in 0..<columns {
+                let x0 = (width * col) / columns
+                let x1 = (width * (col + 1)) / columns
+                guard x1 > x0 else { continue }
+                regions.append((x0, x1, y0, y1))
+            }
+        }
+        return regions
     }
 
     private func encodePrepareLumaInput(
@@ -731,8 +1162,10 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         srcHeight: Int,
         dstWidth: Int,
         dstHeight: Int,
-        horizontalSitingOffset: Float,
-        verticalSitingOffset: Float
+        horizontalSrcOffset: Float,
+        horizontalDstOffset: Float,
+        verticalSrcOffset: Float,
+        verticalDstOffset: Float
     ) throws {
         let tmpBuf = try context.makePrivateBuffer(length: dstWidth * srcHeight * 4)
         let hPipe = try context.computePipeline(library: "Resampling", function: "lanczos3_f32_h")
@@ -743,14 +1176,16 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
             srcHeight: UInt32(srcHeight),
             dstWidth: UInt32(dstWidth),
             dstHeight: UInt32(srcHeight),
-            sitingOffset: horizontalSitingOffset
+            srcOffset: horizontalSrcOffset,
+            dstOffset: horizontalDstOffset
         )
         var vParams = LanczosParamsMetal(
             srcWidth: UInt32(dstWidth),
             srcHeight: UInt32(srcHeight),
             dstWidth: UInt32(dstWidth),
             dstHeight: UInt32(dstHeight),
-            sitingOffset: verticalSitingOffset
+            srcOffset: verticalSrcOffset,
+            dstOffset: verticalDstOffset
         )
 
         enc.setComputePipelineState(hPipe)
@@ -780,7 +1215,7 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         targetWidth: Int,
         targetHeight: Int,
         priorRestored: RestoredGPUBuffers?,
-        chromaSubmission: (() throws -> any MTLCommandBuffer)?
+        chromaSubmission: (() throws -> ChromaPendingWork)?
     ) throws -> any MTLBuffer {
         try autoreleasepool {
             try Task.checkCancellation()
@@ -892,8 +1327,10 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
                         srcHeight: doubledH,
                         dstWidth: targetWidth,
                         dstHeight: targetHeight,
-                        horizontalSitingOffset: 0.5,
-                        verticalSitingOffset: 0.5
+                        horizontalSrcOffset: 0.5,
+                        horizontalDstOffset: 0.5,
+                        verticalSrcOffset: 0.5,
+                        verticalDstOffset: 0.5
                     )
                 }
                 postEnc.endEncoding()
@@ -903,10 +1340,10 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
             // so the GPU starts chroma immediately with zero idle bubble while CPU runs Floyd-Steinberg!
             mpsCommandBuffer.commit()
 
-            var submittedChromaCB: (any MTLCommandBuffer)?
+            var submittedChromaWork: ChromaPendingWork?
             do {
                 if let chromaSubmission {
-                    submittedChromaCB = try chromaSubmission()
+                    submittedChromaWork = try chromaSubmission()
                 }
             } catch {
                 mpsCommandBuffer.waitUntilCompleted()
@@ -949,7 +1386,7 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
                 }
                 try Task.checkCancellation()
             } catch {
-                submittedChromaCB?.waitUntilCompleted()
+                submittedChromaWork?.waitIgnoringErrors()
                 throw error
             }
 
@@ -957,15 +1394,17 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         }
     }
 
-    private func runTiled2x2GPU(
+    private func runTiledGridGPU(
         inputSource: LumaInputSource,
         srcWidth: Int,
         srcHeight: Int,
         targetWidth: Int,
         targetHeight: Int,
+        columns: Int,
+        rows: Int,
         overlap: Int,
         priorRestored: RestoredGPUBuffers?,
-        chromaSubmission: (() throws -> any MTLCommandBuffer)?
+        chromaSubmission: (() throws -> ChromaPendingWork)?
     ) throws -> any MTLBuffer {
         try Task.checkCancellation()
         let useFP16 = (configuration.precision == .fp16)
@@ -1002,25 +1441,17 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
             function: useFP16 ? "stitch_tile_f16_to_f32" : "copy_tile_f32"
         )
 
-        let midX = srcWidth / 2
-        let midY = srcHeight / 2
-        let candidateRegions: [(x0: Int, x1: Int, y0: Int, y1: Int)] = [
-            (0, midX, 0, midY),
-            (midX, srcWidth, 0, midY),
-            (0, midX, midY, srcHeight),
-            (midX, srcWidth, midY, srcHeight),
-        ]
-        let regions = candidateRegions.filter { $0.x1 > $0.x0 && $0.y1 > $0.y0 }
+        let regions = Self.makeTileRegions(width: srcWidth, height: srcHeight, columns: columns, rows: rows)
         guard !regions.isEmpty else {
             throw CharlotteGPUError.invalidFrameDimensions(
                 width: srcWidth,
                 height: srcHeight,
-                reason: "ArtCNN 2x2 tiling produced zero non-empty tiles."
+                reason: "ArtCNN \(columns)x\(rows) tiling produced zero non-empty tiles."
             )
         }
 
         // Execute one tile per MPSCommandBuffer so peak activation memory stays bounded to a single tile
-        // on 8-16 GiB unified-memory Macs while eliminating all CPU tile extraction/stitching loops.
+        // while eliminating all CPU tile extraction/stitching loops.
         for (tileIndex, region) in regions.enumerated() {
             let isFirstTile = (tileIndex == 0)
             let isLastTile = (tileIndex == regions.count - 1)
@@ -1083,7 +1514,8 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
                     dstX0: 0,
                     dstY0: 0,
                     copyWidth: UInt32(tileW),
-                    copyHeight: UInt32(tileH)
+                    copyHeight: UInt32(tileH),
+                    channels: 1
                 )
                 preEnc.setComputePipelineState(extractPipe)
                 preEnc.setBuffer(inFullBuf, offset: 0, index: 0)
@@ -1120,7 +1552,8 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
                     dstX0: UInt32(dstBaseX),
                     dstY0: UInt32(dstBaseY),
                     copyWidth: UInt32(validW),
-                    copyHeight: UInt32(validH)
+                    copyHeight: UInt32(validH),
+                    channels: 1
                 )
                 postEnc.setComputePipelineState(stitchPipe)
                 postEnc.setBuffer(tileOutBuf, offset: 0, index: 0)
@@ -1141,18 +1574,20 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
                         srcHeight: doubledH,
                         dstWidth: targetWidth,
                         dstHeight: targetHeight,
-                        horizontalSitingOffset: 0.5,
-                        verticalSitingOffset: 0.5
+                        horizontalSrcOffset: 0.5,
+                        horizontalDstOffset: 0.5,
+                        verticalSrcOffset: 0.5,
+                        verticalDstOffset: 0.5
                     )
                 }
                 postEnc.endEncoding()
 
                 mpsCommandBuffer.commit()
 
-                var submittedChromaCB: (any MTLCommandBuffer)?
+                var submittedChromaWork: ChromaPendingWork?
                 if isLastTile, let chromaSubmission {
                     do {
-                        submittedChromaCB = try chromaSubmission()
+                        submittedChromaWork = try chromaSubmission()
                     } catch {
                         mpsCommandBuffer.waitUntilCompleted()
                         if initialRootCB !== mpsCommandBuffer.rootCommandBuffer {
@@ -1195,7 +1630,7 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
                     }
                     try Task.checkCancellation()
                 } catch {
-                    submittedChromaCB?.waitUntilCompleted()
+                    submittedChromaWork?.waitIgnoringErrors()
                     throw error
                 }
             }
@@ -1227,7 +1662,12 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
             let graph = MPSGraph()
             let mpsDevice = MPSGraphDevice(mtlDevice: context.device)
 
-            let inShape: [NSNumber] = [1, NSNumber(value: height), NSNumber(value: width), 1]
+            let inShape: [NSNumber] = [
+                1,
+                NSNumber(value: height),
+                NSNumber(value: width),
+                NSNumber(value: topology.inputChannels),
+            ]
             let inputPlaceholder = graph.placeholder(shape: inShape, dataType: dataType, name: "input")
 
             func makeConstant(_ fp32Data: Data, shape: [NSNumber]) -> MPSGraphTensor {
@@ -1280,34 +1720,43 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
                 return graph.multiplication(x, sig, name: "\(name)_mul")
             }
 
-            // Exact 70-node ArtCNN_R8F64 architecture:
-            // Stem (Conv_0) -> 8 Residual Blocks (3 convs + 2 SiLUs + Add) -> Global Skip (Conv_25 + Add)
-            // -> Head (Conv_26 -> DepthToSpace(2, DCR) -> Clip[0, 1])
+            // Dynamic ArtCNN R-series topology:
+            // Stem (Conv_0) -> B Residual Blocks (3 convs + 2 SiLUs + Add) -> Global Skip (Conv_{3B+1} + Add)
+            // -> Head (Conv_{3B+2}) -> [DepthToSpace(2, DCR) for luma doubler] -> Clip[clipMin, clipMax]
             let c0 = conv2d(inputPlaceholder, layerIdx: 0)
             var h = c0
-            for b in 0..<8 {
+            for b in 0..<topology.residualBlocks {
                 let r1 = silu(conv2d(h, layerIdx: 1 + 3 * b), name: "b\(b)_1")
                 let r2 = silu(conv2d(r1, layerIdx: 2 + 3 * b), name: "b\(b)_2")
                 let r3 = conv2d(r2, layerIdx: 3 + 3 * b)
                 h = graph.addition(r3, h, name: "b\(b)_add")
             }
-            let c25 = conv2d(h, layerIdx: 25)
-            let gRes = graph.addition(c25, c0, name: "global_add")
-            let c26 = conv2d(gRes, layerIdx: 26)
+            let globalConvIdx = 3 * topology.residualBlocks + 1
+            let headConvIdx = globalConvIdx + 1
+            let cGlobal = conv2d(h, layerIdx: globalConvIdx)
+            let gRes = graph.addition(cGlobal, c0, name: "global_add")
+            let cHead = conv2d(gRes, layerIdx: headConvIdx)
 
-            // ONNX DepthToSpace(blocksize=2, mode="DCR") == MPSGraph usePixelShuffleOrder: false.
-            let dts = graph.depth(
-                toSpace2DTensor: c26,
-                widthAxis: 2,
-                heightAxis: 1,
-                depthAxis: 3,
-                blockSize: 2,
-                usePixelShuffleOrder: false,
-                name: "d2s"
-            )
+            let preClamp: MPSGraphTensor
+            switch topology.kind {
+            case .lumaDoubler:
+                // ONNX DepthToSpace(blocksize=2, mode="DCR") == MPSGraph usePixelShuffleOrder: false.
+                preClamp = graph.depth(
+                    toSpace2DTensor: cHead,
+                    widthAxis: 2,
+                    heightAxis: 1,
+                    depthAxis: 3,
+                    blockSize: 2,
+                    usePixelShuffleOrder: false,
+                    name: "d2s"
+                )
+            case .chromaReconstructor:
+                preClamp = cHead
+            }
+
             let minConst = graph.constant(clipMin, dataType: dataType)
             let maxConst = graph.constant(clipMax, dataType: dataType)
-            let outTensor = graph.clamp(dts, min: minConst, max: maxConst, name: "output")
+            let outTensor = graph.clamp(preClamp, min: minConst, max: maxConst, name: "output")
 
             let compDesc = MPSGraphCompilationDescriptor()
             compDesc.optimizationLevel = .level1
@@ -1335,6 +1784,636 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         return executable
     }
 
+    // MARK: - Luma-Guided Chroma CNN Pipeline (`ArtCNN_R8F64_Chroma` at Source Resolution)
+
+    private static func makeChromaCNNInputParams(plan: ChromaSubmissionPlan) -> ChromaCNNInputParamsMetal {
+        let yOffset: Float
+        let yScale: Float
+        let uvMidpoint: Float
+        let uvScale: Float
+        switch plan.colorMetadata.range {
+        case .limited:
+            let yLo = Float(plan.format.limitedLumaMin)
+            let yHi = Float(plan.format.limitedLumaMax)
+            yOffset = yLo
+            yScale = 1.0 / (yHi - yLo)
+            uvMidpoint = Float(plan.format.neutralChroma)
+            uvScale = 1.0 / Float(plan.format.limitedChromaMax - plan.format.limitedChromaMin)
+        case .full:
+            yOffset = 0.0
+            yScale = 1.0 / Float(plan.format.maxSampleValue)
+            uvMidpoint = Float(plan.format.neutralChroma)
+            uvScale = 1.0 / Float(plan.format.maxSampleValue)
+        }
+        return ChromaCNNInputParamsMetal(
+            lumaWidth: UInt32(plan.srcWidth),
+            lumaHeight: UInt32(plan.srcHeight),
+            chromaWidth: UInt32(plan.srcChromaW),
+            chromaHeight: UInt32(plan.srcChromaH),
+            ySrcOffset: UInt32(plan.yElemOffset),
+            uSrcOffset: UInt32(plan.uElemOffset),
+            vSrcOffset: UInt32(plan.vElemOffset),
+            yOffset: yOffset,
+            yScale: yScale,
+            uvMidpoint: uvMidpoint,
+            uvScale: uvScale,
+            convert601To709: plan.colorMetadata.matrix == .smpte170m ? 1 : 0
+        )
+    }
+
+    private func encodePrepareChromaCNNInput(
+        into enc: any MTLComputeCommandEncoder,
+        plan: ChromaSubmissionPlan,
+        dstBuf: any MTLBuffer,
+        useFP16: Bool
+    ) throws {
+        let fnName: String
+        switch (plan.format == .yuv420p8, useFP16) {
+        case (true, false): fnName = "prepare_chroma_cnn_input_u8_f32"
+        case (true, true): fnName = "prepare_chroma_cnn_input_u8_f16"
+        case (false, false): fnName = "prepare_chroma_cnn_input_u16_f32"
+        case (false, true): fnName = "prepare_chroma_cnn_input_u16_f16"
+        }
+        let pipe = try context.computePipeline(library: "Resampling", function: fnName)
+        var params = Self.makeChromaCNNInputParams(plan: plan)
+        enc.setComputePipelineState(pipe)
+        enc.setBuffer(plan.ySrcBuf, offset: 0, index: 0)
+        enc.setBuffer(plan.uSrcBuf, offset: 0, index: 1)
+        enc.setBuffer(plan.vSrcBuf, offset: 0, index: 2)
+        enc.setBuffer(dstBuf, offset: 0, index: 3)
+        enc.setBytes(&params, length: MemoryLayout<ChromaCNNInputParamsMetal>.size, index: 4)
+        enc.dispatchThreads(
+            MTLSize(width: plan.srcWidth, height: plan.srcHeight, depth: 1),
+            threadsPerThreadgroup: GPUContext.threadgroupSize2D(for: pipe, width: plan.srcWidth, height: plan.srcHeight)
+        )
+    }
+
+    /// Unpacks NHWC `[1, srcH, srcW, 2]` Chroma CNN output (`BT.709 [0, 1]`), rotates back to `SMPTE 170M`
+    /// via the exact Y-independent 2x2 matrix when needed, applies phase-aligned MPEG-2 left-sited
+    /// Lanczos-3 (`srcOffset: 0.5 -> dstOffset: 0.25` in H; vertical pass skipped when `srcH == dstChromaH`),
+    /// and quantizes U and V to 10-bit `UInt16`.
+    private func encodeChromaCNNPostprocess(
+        into enc: any MTLComputeCommandEncoder,
+        nhwc2Buf: any MTLBuffer,
+        nhwcIsFP16: Bool,
+        plan: ChromaSubmissionPlan,
+        u10Out: any MTLBuffer,
+        v10Out: any MTLBuffer
+    ) throws {
+        let srcCount = plan.srcWidth * plan.srcHeight
+        let dstCount = plan.dstChromaW * plan.dstChromaH
+        let uFull = try context.makePrivateBuffer(length: srcCount * 4)
+        let vFull = try context.makePrivateBuffer(length: srcCount * 4)
+
+        let unpackPipe = try context.computePipeline(
+            library: "Resampling",
+            function: nhwcIsFP16 ? "unpack_chroma_nhwc2_f16_to_planar" : "unpack_chroma_nhwc2_f32_to_planar"
+        )
+        let uvOutScale: Float = (plan.colorMetadata.range == .limited) ? 896.0 : 1023.0
+        var outParams = ChromaCNNOutputParamsMetal(
+            count: UInt32(srcCount),
+            uvOutScale: uvOutScale,
+            convert709To601: plan.colorMetadata.matrix == .smpte170m ? 1 : 0
+        )
+        enc.setComputePipelineState(unpackPipe)
+        enc.setBuffer(nhwc2Buf, offset: 0, index: 0)
+        enc.setBuffer(uFull, offset: 0, index: 1)
+        enc.setBuffer(vFull, offset: 0, index: 2)
+        enc.setBytes(&outParams, length: MemoryLayout<ChromaCNNOutputParamsMetal>.size, index: 3)
+        GPUContext.dispatch1D(encoder: enc, pipeline: unpackPipe, count: srcCount)
+        enc.memoryBarrier(scope: .buffers)
+
+        // Co-sited 4:4:4 (srcOffset = 0.5) -> MPEG-2 left-sited 4:2:0 (dstOffset = 0.25) horizontal pass always runs.
+        let hPipe = try context.computePipeline(library: "Resampling", function: "lanczos3_f32_h")
+        let uHoriz = try context.makePrivateBuffer(length: plan.dstChromaW * plan.srcHeight * 4)
+        let vHoriz = try context.makePrivateBuffer(length: plan.dstChromaW * plan.srcHeight * 4)
+        var hParams = LanczosParamsMetal(
+            srcWidth: UInt32(plan.srcWidth),
+            srcHeight: UInt32(plan.srcHeight),
+            dstWidth: UInt32(plan.dstChromaW),
+            dstHeight: UInt32(plan.srcHeight),
+            srcOffset: 0.5,
+            dstOffset: 0.25
+        )
+        let hGrid = MTLSize(width: plan.dstChromaW, height: plan.srcHeight, depth: 1)
+        let hTG = GPUContext.threadgroupSize2D(for: hPipe, width: plan.dstChromaW, height: plan.srcHeight)
+        enc.setComputePipelineState(hPipe)
+        enc.setBytes(&hParams, length: MemoryLayout<LanczosParamsMetal>.size, index: 2)
+        enc.setBuffer(uFull, offset: 0, index: 0)
+        enc.setBuffer(uHoriz, offset: 0, index: 1)
+        enc.dispatchThreads(hGrid, threadsPerThreadgroup: hTG)
+        enc.setBuffer(vFull, offset: 0, index: 0)
+        enc.setBuffer(vHoriz, offset: 0, index: 1)
+        enc.dispatchThreads(hGrid, threadsPerThreadgroup: hTG)
+        enc.memoryBarrier(scope: .buffers)
+
+        let uFinalF32: any MTLBuffer
+        let vFinalF32: any MTLBuffer
+        if plan.srcHeight != plan.dstChromaH {
+            let vPipe = try context.computePipeline(library: "Resampling", function: "lanczos3_f32_v")
+            uFinalF32 = try context.makePrivateBuffer(length: dstCount * 4)
+            vFinalF32 = try context.makePrivateBuffer(length: dstCount * 4)
+            var vParams = LanczosParamsMetal(
+                srcWidth: UInt32(plan.dstChromaW),
+                srcHeight: UInt32(plan.srcHeight),
+                dstWidth: UInt32(plan.dstChromaW),
+                dstHeight: UInt32(plan.dstChromaH),
+                srcOffset: 0.5,
+                dstOffset: 0.5
+            )
+            let vGrid = MTLSize(width: plan.dstChromaW, height: plan.dstChromaH, depth: 1)
+            let vTG = GPUContext.threadgroupSize2D(for: vPipe, width: plan.dstChromaW, height: plan.dstChromaH)
+            enc.setComputePipelineState(vPipe)
+            enc.setBytes(&vParams, length: MemoryLayout<LanczosParamsMetal>.size, index: 2)
+            enc.setBuffer(uHoriz, offset: 0, index: 0)
+            enc.setBuffer(uFinalF32, offset: 0, index: 1)
+            enc.dispatchThreads(vGrid, threadsPerThreadgroup: vTG)
+            enc.setBuffer(vHoriz, offset: 0, index: 0)
+            enc.setBuffer(vFinalF32, offset: 0, index: 1)
+            enc.dispatchThreads(vGrid, threadsPerThreadgroup: vTG)
+            enc.memoryBarrier(scope: .buffers)
+        } else {
+            // 2160p output: srcHeight == dstChromaH (e.g. 1080) with centered vertical alignment (0.5 -> 0.5) is identity.
+            uFinalF32 = uHoriz
+            vFinalF32 = vHoriz
+        }
+
+        let quantPipe = try context.computePipeline(library: "Resampling", function: "quantize_f32_to_u10_round")
+        var dstCountU = UInt32(dstCount)
+        enc.setComputePipelineState(quantPipe)
+        enc.setBytes(&dstCountU, length: 4, index: 2)
+        enc.setBuffer(uFinalF32, offset: 0, index: 0)
+        enc.setBuffer(u10Out, offset: 0, index: 1)
+        GPUContext.dispatch1D(encoder: enc, pipeline: quantPipe, count: dstCount)
+        enc.setBuffer(vFinalF32, offset: 0, index: 0)
+        enc.setBuffer(v10Out, offset: 0, index: 1)
+        GPUContext.dispatch1D(encoder: enc, pipeline: quantPipe, count: dstCount)
+    }
+
+    private func submitFullFrameChromaCNNAsync(plan: ChromaSubmissionPlan) throws -> ChromaSubmittedState {
+        let executable = try compiledExecutable(
+            width: plan.srcWidth,
+            height: plan.srcHeight,
+            precision: configuration.precision
+        )
+        let useFP16 = (configuration.precision == .fp16)
+        let dataType: MPSDataType = useFP16 ? .float16 : .float32
+        let elemSize = useFP16 ? MemoryLayout<Float16>.size : MemoryLayout<Float>.size
+        let srcCount = plan.srcWidth * plan.srcHeight
+        let dstCount = plan.dstChromaW * plan.dstChromaH
+
+        let inBuf = try context.makePrivateBuffer(length: srcCount * 3 * elemSize)
+        let outBuf = try context.makePrivateBuffer(length: srcCount * 2 * elemSize)
+        let u10Out = try context.makeSharedBuffer(length: dstCount * 2)
+        let v10Out = try context.makeSharedBuffer(length: dstCount * 2)
+
+        let inTD = MPSGraphTensorData(
+            inBuf,
+            shape: [1, NSNumber(value: plan.srcHeight), NSNumber(value: plan.srcWidth), 3],
+            dataType: dataType
+        )
+        let outTD = MPSGraphTensorData(
+            outBuf,
+            shape: [1, NSNumber(value: plan.srcHeight), NSNumber(value: plan.srcWidth), 2],
+            dataType: dataType
+        )
+
+        let capturedError = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let execDesc = MPSGraphExecutableExecutionDescriptor()
+        execDesc.completionHandler = { _, error in
+            if let error {
+                capturedError.withLock { $0 = error.localizedDescription }
+            }
+        }
+
+        let mpsCommandBuffer = MPSCommandBuffer(from: context.commandQueue)
+        let initialRootCB = mpsCommandBuffer.rootCommandBuffer
+
+        guard let preEnc = mpsCommandBuffer.makeComputeCommandEncoder() else {
+            throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaPrep", reason: "No compute encoder.")
+        }
+        try encodePrepareChromaCNNInput(into: preEnc, plan: plan, dstBuf: inBuf, useFP16: useFP16)
+        preEnc.endEncoding()
+
+        _ = executable.encode(
+            to: mpsCommandBuffer,
+            inputs: [inTD],
+            results: [outTD],
+            executionDescriptor: execDesc
+        )
+
+        guard let postEnc = mpsCommandBuffer.makeComputeCommandEncoder() else {
+            throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaPost", reason: "No compute encoder.")
+        }
+        try encodeChromaCNNPostprocess(
+            into: postEnc,
+            nhwc2Buf: outBuf,
+            nhwcIsFP16: useFP16,
+            plan: plan,
+            u10Out: u10Out,
+            v10Out: v10Out
+        )
+        postEnc.endEncoding()
+
+        mpsCommandBuffer.commit()
+
+        return ChromaSubmittedState(
+            u10Buf: u10Out,
+            v10Buf: v10Out,
+            pendingWork: .mpsExecution(
+                mpsCommandBuffer: mpsCommandBuffer,
+                initialRootCB: initialRootCB,
+                capturedError: capturedError
+            )
+        )
+    }
+
+    private func runTiledChromaCNNSync(plan: ChromaSubmissionPlan) throws -> ChromaSubmittedState {
+        try Task.checkCancellation()
+        guard let grid = resolvedTilingPlan(width: plan.srcWidth, height: plan.srcHeight).gridParameters else {
+            let asyncState = try submitFullFrameChromaCNNAsync(plan: plan)
+            try asyncState.pendingWork.waitUntilCompleted()
+            return ChromaSubmittedState(u10Buf: asyncState.u10Buf, v10Buf: asyncState.v10Buf, pendingWork: .none)
+        }
+
+        let useFP16 = (configuration.precision == .fp16)
+        let dataType: MPSDataType = useFP16 ? .float16 : .float32
+        let elemSize = useFP16 ? MemoryLayout<Float16>.size : MemoryLayout<Float>.size
+        let srcCount = plan.srcWidth * plan.srcHeight
+        let dstCount = plan.dstChromaW * plan.dstChromaH
+
+        let inFullBuf = try context.makePrivateBuffer(length: srcCount * 3 * elemSize)
+        let stitchedNHWC2F32 = try context.makePrivateBuffer(length: srcCount * 2 * 4)
+        let u10Out = try context.makeSharedBuffer(length: dstCount * 2)
+        let v10Out = try context.makeSharedBuffer(length: dstCount * 2)
+
+        let extractPipe = try context.computePipeline(
+            library: "Resampling",
+            function: useFP16 ? "copy_tile_f16" : "copy_tile_f32"
+        )
+        let stitchPipe = try context.computePipeline(
+            library: "Resampling",
+            function: useFP16 ? "stitch_tile_f16_to_f32" : "copy_tile_f32"
+        )
+
+        let regions = Self.makeTileRegions(
+            width: plan.srcWidth,
+            height: plan.srcHeight,
+            columns: grid.columns,
+            rows: grid.rows
+        )
+        guard !regions.isEmpty else {
+            throw CharlotteGPUError.invalidFrameDimensions(
+                width: plan.srcWidth,
+                height: plan.srcHeight,
+                reason: "ArtCNN chroma tiling produced zero non-empty tiles."
+            )
+        }
+
+        for (tileIndex, region) in regions.enumerated() {
+            let isFirstTile = (tileIndex == 0)
+            let isLastTile = (tileIndex == regions.count - 1)
+            try autoreleasepool {
+                try Task.checkCancellation()
+                let srcX0 = max(0, region.x0 - grid.overlap)
+                let srcX1 = min(plan.srcWidth, region.x1 + grid.overlap)
+                let srcY0 = max(0, region.y0 - grid.overlap)
+                let srcY1 = min(plan.srcHeight, region.y1 + grid.overlap)
+                let tileW = srcX1 - srcX0
+                let tileH = srcY1 - srcY0
+
+                let executable = try compiledExecutable(width: tileW, height: tileH, precision: configuration.precision)
+                let tileInBuf = try context.makePrivateBuffer(length: tileW * tileH * 3 * elemSize)
+                let tileOutBuf = try context.makePrivateBuffer(length: tileW * tileH * 2 * elemSize)
+
+                let inTD = MPSGraphTensorData(
+                    tileInBuf,
+                    shape: [1, NSNumber(value: tileH), NSNumber(value: tileW), 3],
+                    dataType: dataType
+                )
+                let outTD = MPSGraphTensorData(
+                    tileOutBuf,
+                    shape: [1, NSNumber(value: tileH), NSNumber(value: tileW), 2],
+                    dataType: dataType
+                )
+
+                let capturedError = OSAllocatedUnfairLock<String?>(initialState: nil)
+                let execDesc = MPSGraphExecutableExecutionDescriptor()
+                execDesc.completionHandler = { _, error in
+                    if let error {
+                        capturedError.withLock { $0 = error.localizedDescription }
+                    }
+                }
+
+                let mpsCommandBuffer = MPSCommandBuffer(from: context.commandQueue)
+                let initialRootCB = mpsCommandBuffer.rootCommandBuffer
+
+                guard let preEnc = mpsCommandBuffer.makeComputeCommandEncoder() else {
+                    throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaTileExtract", reason: "No compute encoder.")
+                }
+                if isFirstTile {
+                    try encodePrepareChromaCNNInput(into: preEnc, plan: plan, dstBuf: inFullBuf, useFP16: useFP16)
+                    preEnc.memoryBarrier(scope: .buffers)
+                }
+                var extractParams = TileCopyParamsMetal(
+                    srcWidth: UInt32(plan.srcWidth),
+                    dstWidth: UInt32(tileW),
+                    srcX0: UInt32(srcX0),
+                    srcY0: UInt32(srcY0),
+                    dstX0: 0,
+                    dstY0: 0,
+                    copyWidth: UInt32(tileW),
+                    copyHeight: UInt32(tileH),
+                    channels: 3
+                )
+                preEnc.setComputePipelineState(extractPipe)
+                preEnc.setBuffer(inFullBuf, offset: 0, index: 0)
+                preEnc.setBuffer(tileInBuf, offset: 0, index: 1)
+                preEnc.setBytes(&extractParams, length: MemoryLayout<TileCopyParamsMetal>.size, index: 2)
+                preEnc.dispatchThreads(
+                    MTLSize(width: tileW, height: tileH, depth: 1),
+                    threadsPerThreadgroup: GPUContext.threadgroupSize2D(for: extractPipe, width: tileW, height: tileH)
+                )
+                preEnc.endEncoding()
+
+                _ = executable.encode(
+                    to: mpsCommandBuffer,
+                    inputs: [inTD],
+                    results: [outTD],
+                    executionDescriptor: execDesc
+                )
+
+                guard let postEnc = mpsCommandBuffer.makeComputeCommandEncoder() else {
+                    throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaTileStitch", reason: "No compute encoder.")
+                }
+                let validW = region.x1 - region.x0
+                let validH = region.y1 - region.y0
+                var stitchParams = TileCopyParamsMetal(
+                    srcWidth: UInt32(tileW),
+                    dstWidth: UInt32(plan.srcWidth),
+                    srcX0: UInt32(region.x0 - srcX0),
+                    srcY0: UInt32(region.y0 - srcY0),
+                    dstX0: UInt32(region.x0),
+                    dstY0: UInt32(region.y0),
+                    copyWidth: UInt32(validW),
+                    copyHeight: UInt32(validH),
+                    channels: 2
+                )
+                postEnc.setComputePipelineState(stitchPipe)
+                postEnc.setBuffer(tileOutBuf, offset: 0, index: 0)
+                postEnc.setBuffer(stitchedNHWC2F32, offset: 0, index: 1)
+                postEnc.setBytes(&stitchParams, length: MemoryLayout<TileCopyParamsMetal>.size, index: 2)
+                postEnc.dispatchThreads(
+                    MTLSize(width: validW, height: validH, depth: 1),
+                    threadsPerThreadgroup: GPUContext.threadgroupSize2D(for: stitchPipe, width: validW, height: validH)
+                )
+
+                if isLastTile {
+                    postEnc.memoryBarrier(scope: .buffers)
+                    try encodeChromaCNNPostprocess(
+                        into: postEnc,
+                        nhwc2Buf: stitchedNHWC2F32,
+                        nhwcIsFP16: false,
+                        plan: plan,
+                        u10Out: u10Out,
+                        v10Out: v10Out
+                    )
+                }
+                postEnc.endEncoding()
+
+                mpsCommandBuffer.commit()
+                try ChromaPendingWork.mpsExecution(
+                    mpsCommandBuffer: mpsCommandBuffer,
+                    initialRootCB: initialRootCB,
+                    capturedError: capturedError
+                ).waitUntilCompleted()
+                try Task.checkCancellation()
+            }
+        }
+
+        return ChromaSubmittedState(u10Buf: u10Out, v10Buf: v10Out, pendingWork: .none)
+    }
+
+    private func runRawChromaPipeline(
+        inF32Buf: any MTLBuffer,
+        width: Int,
+        height: Int
+    ) throws -> any MTLBuffer {
+        let useFP16 = (configuration.precision == .fp16)
+        let dataType: MPSDataType = useFP16 ? .float16 : .float32
+        let elemSize = useFP16 ? MemoryLayout<Float16>.size : MemoryLayout<Float>.size
+        let pixelCount = width * height
+
+        if let grid = resolvedTilingPlan(width: width, height: height).gridParameters {
+            let inFullBuf: any MTLBuffer
+            if useFP16 {
+                inFullBuf = try context.makePrivateBuffer(length: pixelCount * 3 * elemSize)
+            } else {
+                inFullBuf = inF32Buf
+            }
+            let outFullF32 = try context.makeSharedBuffer(length: pixelCount * 2 * 4)
+            let extractPipe = try context.computePipeline(
+                library: "Resampling",
+                function: useFP16 ? "copy_tile_f16" : "copy_tile_f32"
+            )
+            let stitchPipe = try context.computePipeline(
+                library: "Resampling",
+                function: useFP16 ? "stitch_tile_f16_to_f32" : "copy_tile_f32"
+            )
+            let regions = Self.makeTileRegions(width: width, height: height, columns: grid.columns, rows: grid.rows)
+
+            for (tileIndex, region) in regions.enumerated() {
+                try autoreleasepool {
+                    try Task.checkCancellation()
+                    let srcX0 = max(0, region.x0 - grid.overlap)
+                    let srcX1 = min(width, region.x1 + grid.overlap)
+                    let srcY0 = max(0, region.y0 - grid.overlap)
+                    let srcY1 = min(height, region.y1 + grid.overlap)
+                    let tileW = srcX1 - srcX0
+                    let tileH = srcY1 - srcY0
+
+                    let executable = try compiledExecutable(width: tileW, height: tileH, precision: configuration.precision)
+                    let tileInBuf = try context.makePrivateBuffer(length: tileW * tileH * 3 * elemSize)
+                    let tileOutBuf = try context.makePrivateBuffer(length: tileW * tileH * 2 * elemSize)
+
+                    let inTD = MPSGraphTensorData(
+                        tileInBuf,
+                        shape: [1, NSNumber(value: tileH), NSNumber(value: tileW), 3],
+                        dataType: dataType
+                    )
+                    let outTD = MPSGraphTensorData(
+                        tileOutBuf,
+                        shape: [1, NSNumber(value: tileH), NSNumber(value: tileW), 2],
+                        dataType: dataType
+                    )
+
+                    let capturedError = OSAllocatedUnfairLock<String?>(initialState: nil)
+                    let execDesc = MPSGraphExecutableExecutionDescriptor()
+                    execDesc.completionHandler = { _, error in
+                        if let error {
+                            capturedError.withLock { $0 = error.localizedDescription }
+                        }
+                    }
+
+                    let mpsCommandBuffer = MPSCommandBuffer(from: context.commandQueue)
+                    let initialRootCB = mpsCommandBuffer.rootCommandBuffer
+
+                    guard let preEnc = mpsCommandBuffer.makeComputeCommandEncoder() else {
+                        throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaRawExtract", reason: "No compute encoder.")
+                    }
+                    if tileIndex == 0 && useFP16 {
+                        let convPipe = try context.computePipeline(library: "Resampling", function: "convert_f32_to_f16")
+                        var countU = UInt32(pixelCount * 3)
+                        preEnc.setComputePipelineState(convPipe)
+                        preEnc.setBuffer(inF32Buf, offset: 0, index: 0)
+                        preEnc.setBuffer(inFullBuf, offset: 0, index: 1)
+                        preEnc.setBytes(&countU, length: 4, index: 2)
+                        GPUContext.dispatch1D(encoder: preEnc, pipeline: convPipe, count: pixelCount * 3)
+                        preEnc.memoryBarrier(scope: .buffers)
+                    }
+                    var extractParams = TileCopyParamsMetal(
+                        srcWidth: UInt32(width),
+                        dstWidth: UInt32(tileW),
+                        srcX0: UInt32(srcX0),
+                        srcY0: UInt32(srcY0),
+                        dstX0: 0,
+                        dstY0: 0,
+                        copyWidth: UInt32(tileW),
+                        copyHeight: UInt32(tileH),
+                        channels: 3
+                    )
+                    preEnc.setComputePipelineState(extractPipe)
+                    preEnc.setBuffer(inFullBuf, offset: 0, index: 0)
+                    preEnc.setBuffer(tileInBuf, offset: 0, index: 1)
+                    preEnc.setBytes(&extractParams, length: MemoryLayout<TileCopyParamsMetal>.size, index: 2)
+                    preEnc.dispatchThreads(
+                        MTLSize(width: tileW, height: tileH, depth: 1),
+                        threadsPerThreadgroup: GPUContext.threadgroupSize2D(for: extractPipe, width: tileW, height: tileH)
+                    )
+                    preEnc.endEncoding()
+
+                    _ = executable.encode(
+                        to: mpsCommandBuffer,
+                        inputs: [inTD],
+                        results: [outTD],
+                        executionDescriptor: execDesc
+                    )
+
+                    guard let postEnc = mpsCommandBuffer.makeComputeCommandEncoder() else {
+                        throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaRawStitch", reason: "No compute encoder.")
+                    }
+                    let validW = region.x1 - region.x0
+                    let validH = region.y1 - region.y0
+                    var stitchParams = TileCopyParamsMetal(
+                        srcWidth: UInt32(tileW),
+                        dstWidth: UInt32(width),
+                        srcX0: UInt32(region.x0 - srcX0),
+                        srcY0: UInt32(region.y0 - srcY0),
+                        dstX0: UInt32(region.x0),
+                        dstY0: UInt32(region.y0),
+                        copyWidth: UInt32(validW),
+                        copyHeight: UInt32(validH),
+                        channels: 2
+                    )
+                    postEnc.setComputePipelineState(stitchPipe)
+                    postEnc.setBuffer(tileOutBuf, offset: 0, index: 0)
+                    postEnc.setBuffer(outFullF32, offset: 0, index: 1)
+                    postEnc.setBytes(&stitchParams, length: MemoryLayout<TileCopyParamsMetal>.size, index: 2)
+                    postEnc.dispatchThreads(
+                        MTLSize(width: validW, height: validH, depth: 1),
+                        threadsPerThreadgroup: GPUContext.threadgroupSize2D(for: stitchPipe, width: validW, height: validH)
+                    )
+                    postEnc.endEncoding()
+
+                    mpsCommandBuffer.commit()
+                    try ChromaPendingWork.mpsExecution(
+                        mpsCommandBuffer: mpsCommandBuffer,
+                        initialRootCB: initialRootCB,
+                        capturedError: capturedError
+                    ).waitUntilCompleted()
+                }
+            }
+            return outFullF32
+        }
+
+        // Full-frame raw chroma inference.
+        let executable = try compiledExecutable(width: width, height: height, precision: configuration.precision)
+        let inBuf: any MTLBuffer = useFP16
+            ? try context.makePrivateBuffer(length: pixelCount * 3 * elemSize)
+            : inF32Buf
+        let mpsOutBuf: any MTLBuffer = useFP16
+            ? try context.makePrivateBuffer(length: pixelCount * 2 * elemSize)
+            : try context.makeSharedBuffer(length: pixelCount * 2 * elemSize)
+        let finalOutF32: any MTLBuffer = useFP16
+            ? try context.makeSharedBuffer(length: pixelCount * 2 * 4)
+            : mpsOutBuf
+
+        let inTD = MPSGraphTensorData(
+            inBuf,
+            shape: [1, NSNumber(value: height), NSNumber(value: width), 3],
+            dataType: dataType
+        )
+        let outTD = MPSGraphTensorData(
+            mpsOutBuf,
+            shape: [1, NSNumber(value: height), NSNumber(value: width), 2],
+            dataType: dataType
+        )
+
+        let capturedError = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let execDesc = MPSGraphExecutableExecutionDescriptor()
+        execDesc.completionHandler = { _, error in
+            if let error {
+                capturedError.withLock { $0 = error.localizedDescription }
+            }
+        }
+
+        let mpsCommandBuffer = MPSCommandBuffer(from: context.commandQueue)
+        let initialRootCB = mpsCommandBuffer.rootCommandBuffer
+
+        if useFP16 {
+            guard let preEnc = mpsCommandBuffer.makeComputeCommandEncoder() else {
+                throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaRawPrep", reason: "No compute encoder.")
+            }
+            let convPipe = try context.computePipeline(library: "Resampling", function: "convert_f32_to_f16")
+            var countU = UInt32(pixelCount * 3)
+            preEnc.setComputePipelineState(convPipe)
+            preEnc.setBuffer(inF32Buf, offset: 0, index: 0)
+            preEnc.setBuffer(inBuf, offset: 0, index: 1)
+            preEnc.setBytes(&countU, length: 4, index: 2)
+            GPUContext.dispatch1D(encoder: preEnc, pipeline: convPipe, count: pixelCount * 3)
+            preEnc.endEncoding()
+        }
+
+        _ = executable.encode(
+            to: mpsCommandBuffer,
+            inputs: [inTD],
+            results: [outTD],
+            executionDescriptor: execDesc
+        )
+
+        if useFP16 {
+            guard let postEnc = mpsCommandBuffer.makeComputeCommandEncoder() else {
+                throw CharlotteGPUError.executionFailed(stage: "ArtCNN.chromaRawPost", reason: "No compute encoder.")
+            }
+            let convPipe = try context.computePipeline(library: "Resampling", function: "convert_f16_to_f32")
+            var countU = UInt32(pixelCount * 2)
+            postEnc.setComputePipelineState(convPipe)
+            postEnc.setBuffer(mpsOutBuf, offset: 0, index: 0)
+            postEnc.setBuffer(finalOutF32, offset: 0, index: 1)
+            postEnc.setBytes(&countU, length: 4, index: 2)
+            GPUContext.dispatch1D(encoder: postEnc, pipeline: convPipe, count: pixelCount * 2)
+            postEnc.endEncoding()
+        }
+
+        mpsCommandBuffer.commit()
+        try ChromaPendingWork.mpsExecution(
+            mpsCommandBuffer: mpsCommandBuffer,
+            initialRootCB: initialRootCB,
+            capturedError: capturedError
+        ).waitUntilCompleted()
+        return finalOutF32
+    }
+
     // MARK: - Single-Command-Buffer Chroma Scaling & Fast UnsafePointer Floyd-Steinberg Dithering
 
     /// Encodes BOTH `U` and `V` chroma normalize + optional MPEG-2 left-sited Lanczos-3 + 10-bit quantization
@@ -1359,7 +2438,7 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         // (`128 -> 512`, `32768 -> 512`) via `(src - offset) * scale` so neutral gray never shifts.
         let offsetTo10: Float
         let scaleTo10: Float
-        switch (plan.format, plan.range) {
+        switch (plan.format, plan.colorMetadata.range) {
         case (.yuv420p8, .limited):
             offsetTo10 = 0.0
             scaleTo10 = 4.0
@@ -1426,14 +2505,16 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
                 srcHeight: UInt32(plan.srcChromaH),
                 dstWidth: UInt32(plan.dstChromaW),
                 dstHeight: UInt32(plan.srcChromaH),
-                sitingOffset: 0.25
+                srcOffset: 0.25,
+                dstOffset: 0.25
             )
             var vParams = LanczosParamsMetal(
                 srcWidth: UInt32(plan.dstChromaW),
                 srcHeight: UInt32(plan.srcChromaH),
                 dstWidth: UInt32(plan.dstChromaW),
                 dstHeight: UInt32(plan.dstChromaH),
-                sitingOffset: 0.5
+                srcOffset: 0.5,
+                dstOffset: 0.5
             )
 
             let hGrid = MTLSize(width: plan.dstChromaW, height: plan.srcChromaH, depth: 1)
@@ -1478,7 +2559,7 @@ public final class ArtCNNUpscaler: @unchecked Sendable {
         enc.endEncoding()
         cmdBuf.commit()
 
-        return ChromaSubmittedState(u10Buf: u10Out, v10Buf: v10Out, commandBuffer: cmdBuf)
+        return ChromaSubmittedState(u10Buf: u10Out, v10Buf: v10Out, pendingWork: .commandBuffer(cmdBuf))
     }
 
     /// Standard serpentine Floyd-Steinberg error-diffusion dithering from normalized FP32 `[0, 1]`

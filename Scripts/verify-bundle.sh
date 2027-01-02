@@ -133,9 +133,11 @@ APP_ICNS="${APP_PATH}/Contents/Resources/AppIcon.icns"
 [[ -s "${APP_ICNS}" ]] || fail "Contents/Resources/AppIcon.icns missing or empty"
 pass "Contents/Resources/AppIcon.icns exists ($(stat -f%z "${APP_ICNS}") bytes)"
 
-ARTCNN_MODEL="${APP_PATH}/Contents/Resources/Models/ArtCNN_R8F64.onnx"
-[[ -s "${ARTCNN_MODEL}" ]] || fail "Bundled MIT ArtCNN_R8F64.onnx missing at ${ARTCNN_MODEL}"
-pass "Contents/Resources/Models/ArtCNN_R8F64.onnx exists ($(stat -f%z "${ARTCNN_MODEL}") bytes)"
+for MODEL_NAME in ArtCNN_R8F64.onnx ArtCNN_R16F96.onnx ArtCNN_R8F64_Chroma.onnx; do
+    ARTCNN_MODEL="${APP_PATH}/Contents/Resources/Models/${MODEL_NAME}"
+    [[ -s "${ARTCNN_MODEL}" ]] || fail "Bundled MIT ${MODEL_NAME} missing at ${ARTCNN_MODEL}"
+    pass "Contents/Resources/Models/${MODEL_NAME} exists ($(stat -f%z "${ARTCNN_MODEL}") bytes)"
+done
 
 GPU_BUNDLE="${APP_PATH}/Contents/Resources/CharlotteGPU_CharlotteGPU.bundle"
 [[ -d "${GPU_BUNDLE}" ]] || fail "CharlotteGPU_CharlotteGPU.bundle (Metal shaders) missing from Contents/Resources"

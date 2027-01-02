@@ -915,6 +915,89 @@ struct PipelineAndVideoToolboxTests {
         #expect(runner.activeProcessCount == 0)
     }
 
+    @Test
+    func `CharlotteGPUVideoProcessor strictly bypasses all ArtCNN neural networks at 1080p and runs R16F96 + Chroma CNN when upscaling`() async throws {
+        let ffmpegURL = try requireLocalFFmpeg()
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let ivfURL = try await makeSyntheticVP9IVF(
+            in: dir,
+            width: 128,
+            height: 72,
+            frameCount: 4,
+            ffmpegURL: ffmpegURL
+        )
+        let runner = FFmpegRunner(locator: FFmpegLocator(environment: ["CHARLOTTE_FFMPEG": ffmpegURL.path]))
+
+        // 1. Strict 1080p zero-NN invariant: inject invalid/non-existent model URLs and enable R16F96 + Chroma CNN
+        //    with upscaleHeight == nil. Processing MUST succeed without ever touching any ONNX model!
+        let bogusModelURL = dir.appendingPathComponent("does_not_exist_luma.onnx")
+        let bogusChromaURL = dir.appendingPathComponent("does_not_exist_chroma.onnx")
+        let bypassProcessor = try CharlotteGPUVideoProcessor(
+            modelURL: bogusModelURL,
+            chromaModelURL: bogusChromaURL,
+            ffmpegRunner: runner
+        )
+        let nonUpscaleReq = VideoProcessingRequest(
+            sourceVideoURL: ivfURL,
+            applyRestoration: true,
+            upscaleHeight: nil,
+            upscaleModel: .r16f96,
+            chromaUpscaleMode: .artcnnR8F64Chroma,
+            upscalePrecision: .fp32
+        )
+        let emittedAtSource = OSAllocatedUnfairLock<Int>(initialState: 0)
+        try await bypassProcessor.processVideo(
+            request: nonUpscaleReq,
+            ffmpegURL: ffmpegURL,
+            onHeader: { info in
+                #expect(info.width == 128)
+                #expect(info.height == 72)
+            },
+            onFrame: { _, _ in
+                emittedAtSource.withLock { $0 += 1 }
+            }
+        )
+        #expect(emittedAtSource.withLock { $0 } == 4)
+
+        // 2. Verify ArtCNNModelLocator locates all 3 bundled models and runs real R16F96 + R8F64_Chroma end-to-end.
+        let locator = ArtCNNModelLocator(
+            environment: [:],
+            bundleResourceURL: nil,
+            executableURL: nil,
+            workingDirectoryURL: Self.repoRootURL()
+        )
+        #expect(locator.locate(model: .r8f64)?.lastPathComponent == "ArtCNN_R8F64.onnx")
+        #expect(locator.locate(model: .r16f96)?.lastPathComponent == "ArtCNN_R16F96.onnx")
+        #expect(locator.locateChromaModel()?.lastPathComponent == "ArtCNN_R8F64_Chroma.onnx")
+
+        let processor = try CharlotteGPUVideoProcessor(modelLocator: locator, ffmpegRunner: runner)
+        let hqReq = VideoProcessingRequest(
+            sourceVideoURL: ivfURL,
+            applyRestoration: true,
+            upscaleHeight: 144,
+            upscaleModel: .r16f96,
+            chromaUpscaleMode: .artcnnR8F64Chroma,
+            upscalePrecision: .fp32
+        )
+        let hqFrames = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        try await processor.processVideo(
+            request: hqReq,
+            ffmpegURL: ffmpegURL,
+            onHeader: { info in
+                #expect(info.width == 256)
+                #expect(info.height == 144)
+                #expect(info.pixelFormat == .yuv420p10le)
+            },
+            onFrame: { _, data in
+                hqFrames.withLock { $0.append(data) }
+            }
+        )
+        #expect(hqFrames.withLock { $0.count } == 4)
+        #expect(runner.activeProcessCount == 0)
+    }
+
     // MARK: - Hardening & Deadlock/Cancel Regression Tests
 
     @Test

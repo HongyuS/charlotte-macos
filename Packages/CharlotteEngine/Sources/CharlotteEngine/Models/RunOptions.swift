@@ -28,6 +28,47 @@ public enum AudioCodec: String, Sendable, Codable, CaseIterable, Hashable {
     }
 }
 
+/// Luma 2× super-resolution model used when upscaling (`1440p` or `2160p`).
+public enum UpscaleModel: String, Sendable, Codable, CaseIterable, Hashable {
+    /// Default balanced `ArtCNN_R8F64.onnx` (8 residual blocks, 64 channels, upstream `v3.0.2` parity).
+    case r8f64
+    /// Optional high-quality `ArtCNN_R16F96.onnx` (16 residual blocks, 96 channels, ~4.4× GPU compute).
+    case r16f96
+
+    /// Bundled ONNX filename in `Contents/Resources/Models/`.
+    public var fileName: String {
+        switch self {
+        case .r8f64: "ArtCNN_R8F64.onnx"
+        case .r16f96: "ArtCNN_R16F96.onnx"
+        }
+    }
+}
+
+/// Chroma (`U`/`V`) upscaling strategy used when upscaling (`1440p` or `2160p`).
+public enum ChromaUpscaleMode: String, Sendable, Codable, CaseIterable, Hashable {
+    /// Default MPEG-2 left-sited Metal `Lanczos-3` scaling (fast, overlaps with CPU dithering).
+    case lanczos3
+    /// Optional 1080p luma-guided `ArtCNN_R8F64_Chroma.onnx` reconstruction with `SMPTE 170M <-> BT.709`
+    /// matrix conversion and phase-aligned MPEG-2 left-sited resampling.
+    case artcnnR8F64Chroma
+
+    /// Canonical CLI flag value for `--chroma-upscale`.
+    public var cliValue: String {
+        switch self {
+        case .lanczos3: "lanczos3"
+        case .artcnnR8F64Chroma: "artcnn"
+        }
+    }
+
+    /// Bundled ONNX filename when neural chroma reconstruction is enabled, or `nil` for `Lanczos-3`.
+    public var modelFileName: String? {
+        switch self {
+        case .lanczos3: nil
+        case .artcnnR8F64Chroma: "ArtCNN_R8F64_Chroma.onnx"
+        }
+    }
+}
+
 /// Floating-point precision mode for Apple Silicon `MPSGraph` ArtCNN upscaling.
 public enum UpscalePrecision: String, Sendable, Codable, CaseIterable, Hashable {
     /// Default bit-accurate FP32 GPU execution avoiding 10-bit quantization artifacts.
@@ -42,6 +83,29 @@ public enum EncoderMode: String, Sendable, Codable, CaseIterable, Hashable {
     case libx265
     /// Opt-in macOS 27 VideoToolbox hardware HEVC Main10 fast mode.
     case videoToolboxFast
+}
+
+/// High-level one-click video quality presets derived directly from ``RunOptions``
+/// without storing a redundant persisted field that could drift out of sync.
+public enum VideoQualityPreset: String, Sendable, CaseIterable, Hashable {
+    /// Source 1080p without Metal restoration (lossless VP9 copy unless hard-sub is active).
+    case originalLossless
+    /// 2160p + Metal restoration + ArtCNN R8F64 + Lanczos-3 + FP32 + VideoToolbox hardware HEVC.
+    case fast4K
+    /// Recommended sweet spot: 2160p + Metal restoration + ArtCNN R8F64 + R8F64 Chroma + FP32 + libx265 (CRF 13, medium).
+    case balanced4K
+    /// Maximum model tier: 2160p + Metal restoration + ArtCNN R16F96 + R8F64 Chroma + FP32 + libx265 (CRF 13, slow).
+    case archival4K
+    /// Any combination of resolution, filters, models, precision, or encoder settings outside the 4 built-in presets.
+    case custom
+
+    /// The 4 selectable presets in UI display order.
+    public static let selectablePresets: [VideoQualityPreset] = [
+        .originalLossless,
+        .fast4K,
+        .balanced4K,
+        .archival4K,
+    ]
 }
 
 /// Supported `libx265` speed/compression presets matching upstream `stages/encode.py`.
@@ -161,6 +225,10 @@ public struct RunOptions: Sendable, Equatable, Codable {
             upscaleHeight = Self.normalizeUpscaleHeight(upscaleHeight)
         }
     }
+    /// Luma ArtCNN model used strictly when `upscales == true` (`1440p` or `2160p`).
+    public var upscaleModel: UpscaleModel
+    /// Chroma upscaling mode used strictly when `upscales == true` (`1440p` or `2160p`).
+    public var chromaUpscaleMode: ChromaUpscaleMode
     public var upscalePrecision: UpscalePrecision
     public var encoderMode: EncoderMode
 
@@ -195,6 +263,8 @@ public struct RunOptions: Sendable, Equatable, Codable {
         hardSub: Bool = false,
         effectCards: Bool = true,
         upscaleHeight: Int? = nil,
+        upscaleModel: UpscaleModel = .r8f64,
+        chromaUpscaleMode: ChromaUpscaleMode = .lanczos3,
         upscalePrecision: UpscalePrecision = .fp32,
         encoderMode: EncoderMode = .libx265,
         crf: Double? = nil,
@@ -211,6 +281,8 @@ public struct RunOptions: Sendable, Equatable, Codable {
         self.hardSub = hardSub
         self.effectCards = effectCards
         self.upscaleHeight = Self.normalizeUpscaleHeight(upscaleHeight)
+        self.upscaleModel = upscaleModel
+        self.chromaUpscaleMode = chromaUpscaleMode
         self.upscalePrecision = upscalePrecision
         self.encoderMode = encoderMode
         self.crf = Self.normalizeCRF(crf)
@@ -280,6 +352,71 @@ public struct RunOptions: Sendable, Equatable, Codable {
         x265Params ?? Self.defaultX265Params(for: effectivePreset)
     }
 
+    /// Derived one-click video quality preset matching the current video/encoding parameters.
+    ///
+    /// Orthogonal content overlay flags (`hardSub`, `effectCards`) and audio/subtitle settings
+    /// do not affect preset classification.
+    public var videoQualityPreset: VideoQualityPreset {
+        if !applyRestoration && upscaleHeight == nil {
+            return .originalLossless
+        }
+        guard applyRestoration, upscaleHeight == 2160, upscalePrecision == .fp32, crf == nil else {
+            return .custom
+        }
+        switch (upscaleModel, chromaUpscaleMode, encoderMode) {
+        case (.r8f64, .lanczos3, .videoToolboxFast):
+            return .fast4K
+        case (.r8f64, .artcnnR8F64Chroma, .libx265) where preset == .medium && x265Params == nil:
+            return .balanced4K
+        case (.r16f96, .artcnnR8F64Chroma, .libx265) where preset == nil && x265Params == nil:
+            return .archival4K
+        default:
+            return .custom
+        }
+    }
+
+    /// Applies one of the 4 built-in video quality presets while preserving orthogonal content
+    /// overlay flags (`hardSub`, `effectCards`) and audio/subtitle/output preferences.
+    public mutating func apply(_ qualityPreset: VideoQualityPreset) {
+        switch qualityPreset {
+        case .originalLossless:
+            applyRestoration = false
+            upscaleHeight = nil
+        case .fast4K:
+            applyRestoration = true
+            upscaleHeight = 2160
+            upscaleModel = .r8f64
+            chromaUpscaleMode = .lanczos3
+            upscalePrecision = .fp32
+            encoderMode = .videoToolboxFast
+            crf = nil
+            preset = nil
+            x265Params = nil
+        case .balanced4K:
+            applyRestoration = true
+            upscaleHeight = 2160
+            upscaleModel = .r8f64
+            chromaUpscaleMode = .artcnnR8F64Chroma
+            upscalePrecision = .fp32
+            encoderMode = .libx265
+            crf = nil
+            preset = .medium
+            x265Params = nil
+        case .archival4K:
+            applyRestoration = true
+            upscaleHeight = 2160
+            upscaleModel = .r16f96
+            chromaUpscaleMode = .artcnnR8F64Chroma
+            upscalePrecision = .fp32
+            encoderMode = .libx265
+            crf = nil
+            preset = nil
+            x265Params = nil
+        case .custom:
+            break
+        }
+    }
+
     /// Formats `RunOptions` into `charlotte-cli` arguments with exact upstream parity.
     public func toCLIArguments() -> [String] {
         var args: [String] = [
@@ -309,6 +446,14 @@ public struct RunOptions: Sendable, Equatable, Codable {
         if let height = upscaleHeight {
             args.append("--upscale")
             args.append(String(height))
+            if upscaleModel != .r8f64 {
+                args.append("--upscale-model")
+                args.append(upscaleModel.rawValue)
+            }
+            if chromaUpscaleMode != .lanczos3 {
+                args.append("--chroma-upscale")
+                args.append(chromaUpscaleMode.cliValue)
+            }
         }
         if reencodes {
             args.append("--crf")
@@ -336,6 +481,8 @@ public struct RunOptions: Sendable, Equatable, Codable {
         case hardSub
         case effectCards
         case upscaleHeight
+        case upscaleModel
+        case chromaUpscaleMode
         case upscalePrecision
         case encoderMode
         case crf
@@ -355,6 +502,8 @@ public struct RunOptions: Sendable, Equatable, Codable {
         let hardSub = (try? container.decodeIfPresent(Bool.self, forKey: .hardSub)) ?? false
         let effectCards = (try? container.decodeIfPresent(Bool.self, forKey: .effectCards)) ?? true
         let rawHeight = try? container.decodeIfPresent(Int.self, forKey: .upscaleHeight)
+        let upscaleModel = (try? container.decodeIfPresent(UpscaleModel.self, forKey: .upscaleModel)) ?? .r8f64
+        let chromaUpscaleMode = (try? container.decodeIfPresent(ChromaUpscaleMode.self, forKey: .chromaUpscaleMode)) ?? .lanczos3
         let upscalePrecision = (try? container.decodeIfPresent(UpscalePrecision.self, forKey: .upscalePrecision)) ?? .fp32
         let encoderMode = (try? container.decodeIfPresent(EncoderMode.self, forKey: .encoderMode)) ?? .libx265
         let rawCRF = try? container.decodeIfPresent(Double.self, forKey: .crf)
@@ -380,6 +529,8 @@ public struct RunOptions: Sendable, Equatable, Codable {
             hardSub: hardSub,
             effectCards: effectCards,
             upscaleHeight: rawHeight,
+            upscaleModel: upscaleModel,
+            chromaUpscaleMode: chromaUpscaleMode,
             upscalePrecision: upscalePrecision,
             encoderMode: encoderMode,
             crf: rawCRF,
